@@ -433,3 +433,129 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(attempts, [0.0, 4.0])
             finally:
                 await runner.stop()
+
+    async def test_shuffle_and_new_videos_mixed_into_remaining_queue(self):
+        import random
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = Settings(
+                api_id=1,
+                api_hash="hash",
+                bot_token="tok",
+                hls_output_dir=tmpdir,
+                hls_time=2,
+                hls_list_size=3,
+                hls_delete_threshold=1,
+                hls_mode="loop,shuffle",
+                hls_loop_all=True,
+                hls_shuffle=True,
+            )
+            ch = ChannelConfig(cid=-10044, name="ShuffleTest")
+            initial = [VideoPost(ch.cid, i, f"f{i}", f"u{i}", 100, "video/mp4", f"{i}.mp4") for i in range(1, 6)]
+            new_post = VideoPost(ch.cid, 99, "f99", "u99", 100, "video/mp4", "99.mp4")
+            played: list[int] = []
+            list_calls = 0
+            runner: ChannelRunner
+
+            async def list_videos(cid: int):
+                nonlocal list_calls
+                list_calls += 1
+                if list_calls == 1:
+                    return list(initial)
+                if list_calls == 2:
+                    return list(initial) + [new_post]
+                runner._stop_event.set()
+                return list(initial) + [new_post]
+
+            runner = ChannelRunner(
+                channel=ch,
+                settings=settings,
+                local_port=8080,
+                list_videos_fn=list_videos,
+                stream_range_fn=lambda *a: None,
+                register_source_fn=lambda *a: None,
+                unregister_source_fn=lambda *a: None,
+                pace_realtime=False,
+                empty_retry_delay=0.05,
+            )
+
+            def fake_job(post: VideoPost):
+                played.append(post.msg_id)
+                if len(played) == 1:
+                    runner.request_refresh()
+                staging = str(Path(runner.hls.output_dir) / "_staging" / f"job_{post.msg_id}_{len(played)}")
+                return _FakeJob(f"job_{post.msg_id}_{len(played)}", staging, [("s0.ts", 2.0)], fail=False)
+
+            runner._create_job = fake_job  # type: ignore[method-assign]
+            rng_state = random.getstate()
+            random.seed(42)
+            try:
+                await runner.run()
+            finally:
+                random.setstate(rng_state)
+
+            # First cycle should play all 5 initial videos + the newly added msg_id 99 without repeating any in cycle 1
+            first_cycle_played = played[:6]
+            self.assertEqual(set(first_cycle_played), {1, 2, 3, 4, 5, 99})
+            # With seed 42, new_post (99) is shuffled into the remaining queue rather than forced last
+            self.assertNotEqual(first_cycle_played[-1], 99)
+
+    async def test_no_loop_waits_and_plays_only_new_videos_on_refresh(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = Settings(
+                api_id=1,
+                api_hash="hash",
+                bot_token="tok",
+                hls_output_dir=tmpdir,
+                hls_time=2,
+                hls_list_size=3,
+                hls_delete_threshold=1,
+                hls_mode="none",
+                hls_loop_all=False,
+                hls_shuffle=False,
+            )
+            ch = ChannelConfig(cid=-10033, name="NoLoopTest")
+            initial = [
+                VideoPost(ch.cid, 1, "f1", "u1", 100, "video/mp4", "1.mp4"),
+                VideoPost(ch.cid, 2, "f2", "u2", 100, "video/mp4", "2.mp4"),
+            ]
+            updated = initial + [VideoPost(ch.cid, 3, "f3", "u3", 100, "video/mp4", "3.mp4")]
+            played: list[int] = []
+            list_calls = 0
+
+            async def list_videos(cid: int):
+                nonlocal list_calls
+                list_calls += 1
+                if list_calls == 1:
+                    return list(initial)
+                return list(updated)
+
+            runner = ChannelRunner(
+                channel=ch,
+                settings=settings,
+                local_port=8080,
+                list_videos_fn=list_videos,
+                stream_range_fn=lambda *a: None,
+                register_source_fn=lambda *a: None,
+                unregister_source_fn=lambda *a: None,
+                pace_realtime=False,
+                empty_retry_delay=0.05,
+            )
+
+            def fake_job(post: VideoPost):
+                played.append(post.msg_id)
+                staging = str(Path(runner.hls.output_dir) / "_staging" / f"job_{post.msg_id}")
+                return _FakeJob(f"job_{post.msg_id}", staging, [("s0.ts", 2.0)], fail=False)
+
+            runner._create_job = fake_job  # type: ignore[method-assign]
+            task = runner.start()
+            try:
+                await asyncio.sleep(0.1)
+                self.assertEqual(played, [1, 2])
+
+                # Trigger refresh with new video 3: should play only 3, not replay 1 or 2
+                runner.request_refresh()
+                await asyncio.sleep(0.1)
+                self.assertEqual(played, [1, 2, 3])
+            finally:
+                await runner.stop()

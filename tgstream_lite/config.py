@@ -99,6 +99,9 @@ class Settings:
     hls_delete_threshold: int = 2
     hls_video_mode: str = "auto"
     hls_audio_mode: str = "auto"
+    hls_mode: str = "loop"
+    hls_loop_all: bool = True
+    hls_shuffle: bool = False
     ffmpeg_preset: str = "veryfast"
     ffmpeg_threads: int = 0
     resume_state_file: str = "resume_state.json"
@@ -127,6 +130,10 @@ class Settings:
         audio_mode = _env_str("HLS_AUDIO_MODE", "auto").lower()
         if audio_mode not in ("auto", "copy", "aac"):
             audio_mode = "auto"
+
+        hls_mode = _env_str("HLS_MODE", "loop").lower() or "loop"
+        hls_loop_all = "loop" in hls_mode
+        hls_shuffle = "shuffle" in hls_mode
 
         base_url = _env_str("BASE_URL", "").rstrip("/")
         log_level = _env_str("LOG_LEVEL", "INFO").upper()
@@ -157,6 +164,9 @@ class Settings:
             hls_delete_threshold=_env_int("HLS_DELETE_THRESHOLD", 2, minimum=0),
             hls_video_mode=video_mode,
             hls_audio_mode=audio_mode,
+            hls_mode=hls_mode,
+            hls_loop_all=hls_loop_all,
+            hls_shuffle=hls_shuffle,
             ffmpeg_preset=_env_str("FFMPEG_PRESET", "veryfast") or "veryfast",
             ffmpeg_threads=_env_int("FFMPEG_THREADS", 0, minimum=0),
             resume_state_file=_env_str("RESUME_STATE_FILE", "resume_state.json"),
@@ -196,6 +206,7 @@ class Settings:
             f"auth={auth_mode}, workers={len(self.multi_tokens)}, channels=[{ch_desc}], port={self.port}, "
             f"hls_time={self.hls_time}s, list_size={self.hls_list_size}, "
             f"video_mode={self.hls_video_mode}, audio_mode={self.hls_audio_mode}, "
+            f"hls_mode={self.hls_mode}, "
             f"max_transcodes={self.max_concurrent_transcodes or 'unlimited'}, "
             f"max_tg_fetches={self.max_concurrent_tg_fetches or 'unlimited'}"
         )

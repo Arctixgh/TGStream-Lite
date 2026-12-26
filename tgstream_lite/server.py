@@ -196,6 +196,9 @@ def create_app(registry: StreamRegistry) -> FastAPI:
                     "hls_list_size": registry.settings.hls_list_size,
                     "hls_video_mode": registry.settings.hls_video_mode,
                     "hls_audio_mode": registry.settings.hls_audio_mode,
+                    "hls_mode": registry.settings.hls_mode,
+                    "hls_loop_all": registry.settings.hls_loop_all,
+                    "hls_shuffle": registry.settings.hls_shuffle,
                     "max_concurrent_transcodes": registry.settings.max_concurrent_transcodes,
                     "max_concurrent_tg_fetches": registry.settings.max_concurrent_tg_fetches,
                     "resume_enabled": bool(

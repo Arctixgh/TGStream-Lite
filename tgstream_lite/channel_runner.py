@@ -4,6 +4,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import threading
 import time
 import uuid
@@ -367,7 +368,7 @@ class ChannelRunner:
                 return False
         return False
 
-    async def _append_new_posts(self, posts: List[VideoPost]) -> None:
+    async def _append_new_posts(self, posts: List[VideoPost], next_idx: int = 0) -> None:
         """Append newly uploaded videos without disrupting playback."""
         try:
             latest = await self._list_videos(self.channel.cid)
@@ -379,51 +380,103 @@ class ChannelRunner:
         known_ids = {p.msg_id for p in posts}
         added = [p for p in latest if p.msg_id not in known_ids]
         if added:
-            posts.extend(added)
+            if self.settings.hls_shuffle:
+                remaining = posts[next_idx:] + added
+                random.shuffle(remaining)
+                posts[next_idx:] = remaining
+            else:
+                posts.extend(added)
             self.total_videos = len(posts)
             LOGGER.info("[%s] Added %d new video(s) to active playlist (total=%d)", self.channel.cid, len(added), len(posts))
+
+    async def _wait_for_refresh_or_stop(self) -> None:
+        """Wait for a manual/periodic refresh or stop signal when loop_all is disabled."""
+        while not self._stop_event.is_set() and not self._refresh_event.is_set():
+            timeout = self._playlist_refresh_sec if self._playlist_refresh_sec > 0 else None
+            wait_refresh = asyncio.create_task(self._refresh_event.wait())
+            wait_stop = asyncio.create_task(self._stop_event.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    [wait_refresh, wait_stop],
+                    timeout=timeout,
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                if not done and timeout is not None:
+                    # Periodic refresh interval elapsed
+                    self._refresh_event.set()
+                    break
+            finally:
+                for t in (wait_refresh, wait_stop):
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(wait_refresh, wait_stop, return_exceptions=True)
 
     async def run(self) -> None:
         await self.hls.start()
         first_cycle = True
+        last_played_msg_id: Optional[int] = None
+        posts: List[VideoPost] = []
         try:
             while not self._stop_event.is_set():
                 if not await self._wait_if_idle():
                     break
-                try:
-                    posts = await self._list_videos(self.channel.cid)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    LOGGER.error("[%s] Failed to list channel videos: %s", self.channel.cid, exc)
-                    await self._wait_or_stop(self._empty_retry_delay)
-                    continue
 
-                if not posts:
-                    LOGGER.warning("[%s] No playable video posts found; retrying in %.1fs", self.channel.cid, self._empty_retry_delay)
-                    await self._wait_or_stop(self._empty_retry_delay)
-                    continue
+                if first_cycle or self.settings.hls_loop_all or not posts:
+                    try:
+                        posts = await self._list_videos(self.channel.cid)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        LOGGER.error("[%s] Failed to list channel videos: %s", self.channel.cid, exc)
+                        await self._wait_or_stop(self._empty_retry_delay)
+                        continue
+
+                    if not posts:
+                        LOGGER.warning("[%s] No playable video posts found; retrying in %.1fs", self.channel.cid, self._empty_retry_delay)
+                        await self._wait_or_stop(self._empty_retry_delay)
+                        continue
 
                 resume_offset = 0.0
+                resumed_first = False
                 if first_cycle and self._resume_store is not None:
                     saved = self._resume_store.get(self.channel.cid)
                     if saved is not None:
                         posts = rotate_posts_from_msg_id(posts, saved.msg_id)
                         if posts[0].msg_id == saved.msg_id and saved.offset_sec > 0:
                             resume_offset = saved.offset_sec
+                            resumed_first = True
                         LOGGER.info(
                             "[%s] Resuming playlist from msg=%s (offset=%.1fs)",
                             self.channel.cid,
                             posts[0].msg_id,
                             resume_offset,
                         )
+
+                if self.settings.hls_shuffle and len(posts) > 1:
+                    if resumed_first:
+                        tail = posts[1:]
+                        random.shuffle(tail)
+                        posts = [posts[0]] + tail
+                    else:
+                        random.shuffle(posts)
+                        if last_played_msg_id is not None and posts[0].msg_id == last_played_msg_id:
+                            swap_idx = random.randrange(1, len(posts))
+                            posts[0], posts[swap_idx] = posts[swap_idx], posts[0]
+
                 first_cycle = False
                 self.total_videos = len(posts)
                 last_refresh_at = time.monotonic()
 
-                LOGGER.info("[%s] Starting playlist loop (%d videos)", self.channel.cid, len(posts))
+                LOGGER.info(
+                    "[%s] Starting playlist cycle (%d videos, loop=%s, shuffle=%s)",
+                    self.channel.cid,
+                    len(posts),
+                    self.settings.hls_loop_all,
+                    self.settings.hls_shuffle,
+                )
                 played_in_cycle = 0
                 idx = 0
+
                 while (idx < len(posts) or self._refresh_event.is_set()) and not self._stop_event.is_set():
                     if self._refresh_event.is_set() or (
                         self._playlist_refresh_sec > 0
@@ -431,7 +484,7 @@ class ChannelRunner:
                     ):
                         self._refresh_event.clear()
                         last_refresh_at = time.monotonic()
-                        await self._append_new_posts(posts)
+                        await self._append_new_posts(posts, next_idx=idx)
                     if idx >= len(posts):
                         break
 
@@ -441,10 +494,35 @@ class ChannelRunner:
                     resume_offset = 0.0
                     if await self._play_post_with_recovery(post, initial_offset=offset):
                         played_in_cycle += 1
+                        last_played_msg_id = post.msg_id
 
                 if played_in_cycle == 0 and not self._stop_event.is_set():
                     LOGGER.warning("[%s] All %d posts failed in cycle; backing off %.1fs", self.channel.cid, len(posts), self._empty_retry_delay)
                     await self._wait_or_stop(self._empty_retry_delay)
+                    continue
+
+                if not self.settings.hls_loop_all and not self._stop_event.is_set():
+                    LOGGER.info("[%s] Playlist finished (loop disabled); waiting for new videos or stop", self.channel.cid)
+                    while not self._stop_event.is_set():
+                        await self._wait_for_refresh_or_stop()
+                        if self._stop_event.is_set():
+                            break
+                        if self._refresh_event.is_set():
+                            self._refresh_event.clear()
+                            prev_len = len(posts)
+                            await self._append_new_posts(posts, next_idx=prev_len)
+                            new_idx = prev_len
+                            while (new_idx < len(posts) or self._refresh_event.is_set()) and not self._stop_event.is_set():
+                                if self._refresh_event.is_set():
+                                    self._refresh_event.clear()
+                                    await self._append_new_posts(posts, next_idx=new_idx)
+                                if new_idx >= len(posts):
+                                    break
+                                post = posts[new_idx]
+                                new_idx += 1
+                                if await self._play_post_with_recovery(post, initial_offset=0.0):
+                                    last_played_msg_id = post.msg_id
+                    break
         finally:
             await self.hls.stop()
 

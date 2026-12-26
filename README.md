@@ -4,7 +4,7 @@
 
 **Lightweight, self-contained Telegram-to-HLS & IPTV live streamer for low-resource devices**
 
-![Version](https://img.shields.io/badge/version-1.1.5-blue)
+![Version](https://img.shields.io/badge/version-1.1.6-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2F%20MPEG--TS-007808?logo=ffmpeg&logoColor=white)
 
@@ -92,6 +92,7 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 | `HLS_DELETE_THRESHOLD` | `2` | Extra expired segments retained before deletion |
 | `HLS_VIDEO_MODE` | `auto` | `auto` (copy H.264 8-bit, transcode others), `copy` (always copy), or `h264` (always transcode) |
 | `HLS_AUDIO_MODE` | `auto` | `auto` (copy AAC, transcode others per track), `copy` (always copy), or `aac` (always transcode) |
+| `HLS_MODE` | `loop` | Playback mode: `loop` (loop all in order), `shuffle` (shuffle once), `loop,shuffle` (loop & shuffle), or `none` (play once) |
 | `FFMPEG_PRESET` | `veryfast` | `libx264` encoding preset when transcoding video |
 | `FFMPEG_THREADS` | `0` | Per-process FFmpeg thread limit (`0` = auto) |
 | `MAX_BUFFERED_SEGMENTS` | `4` | Bounded segment queue size per channel |
@@ -169,8 +170,13 @@ With defaults (`HLS_LIST_SIZE=6`, `HLS_DELETE_THRESHOLD=2`, `MAX_BUFFERED_SEGMEN
 
 To reduce disk usage further (e.g., on small SD cards or `tmpfs`), lower `HLS_LIST_SIZE` (e.g. `4`), `HLS_DELETE_THRESHOLD` (`1`), `MAX_BUFFERED_SEGMENTS` (`2`), and `HLS_TIME` (`2`).
 
-### Playback Modes (Resume, Refresh & Idle Auto-Pause)
+### Playback Modes (Loop/Shuffle, Resume, Refresh & Idle Auto-Pause)
 
+- **Loop & Shuffle (`HLS_MODE=loop`)**:
+  - `loop` *(default)*: Loops all channel videos in chronological order.
+  - `loop,shuffle`: Shuffles all videos, mixes newly arrived videos into the remaining queue, and re-shuffles on every loop.
+  - `shuffle`: Shuffles all videos and plays them once (waiting for newly uploaded videos via refresh without replaying old ones).
+  - `none`: Plays all videos once in chronological order without looping.
 - **Resume (`RESUME_STATE_FILE=resume_state.json`)**: Saves the current `msg_id` and elapsed `offset_sec` every ~15 seconds so restarts resume near where playback left off via fast FFmpeg input seeking (with automatic fallback to `0s` if seeking fails). Set `RESUME_STATE_FILE=off` to always start from the first video.
 - **Live Playlist Refresh (`PLAYLIST_REFRESH_MIN=0`, `/refresh`)**: Trigger `GET` or `POST /refresh` anytime (or set `PLAYLIST_REFRESH_MIN=30`) to append newly uploaded Telegram videos to the active playlist between episodes without interrupting the current stream.
 - **Idle Auto-Pause (`IDLE_PAUSE_SEC=0`)**:

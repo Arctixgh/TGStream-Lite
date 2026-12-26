@@ -131,3 +131,22 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
             # Path traversal rejected
             status, _, _ = await _asgi_get(app, "/hls/..%2Fsecret/index.m3u8")
             self.assertEqual(status, 400)
+
+    def test_hls_mode_from_env(self):
+        import os
+        from unittest.mock import patch
+
+        cases = [
+            ("", "loop", True, False),
+            ("loop", "loop", True, False),
+            ("shuffle", "shuffle", False, True),
+            ("loop,shuffle", "loop,shuffle", True, True),
+            ("LOOP_SHUFFLE", "loop_shuffle", True, True),
+            ("none", "none", False, False),
+        ]
+        for raw, expected_mode, expected_loop, expected_shuffle in cases:
+            with patch.dict(os.environ, {"HLS_MODE": raw}, clear=False):
+                s = Settings.from_env(env_path="__nonexistent__.env")
+                self.assertEqual(s.hls_mode, expected_mode)
+                self.assertEqual(s.hls_loop_all, expected_loop)
+                self.assertEqual(s.hls_shuffle, expected_shuffle)
