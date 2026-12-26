@@ -331,18 +331,30 @@ def create_app(registry: StreamRegistry) -> FastAPI:
 
         async def body_stream():
             gen = source.stream_range(start, end)
+            expected = end - start + 1
+            sent = 0
             try:
                 async for chunk in gen:
                     if source.stopped:
+                        await asyncio.sleep(10)
                         return
                     if not source._probing:
                         await source.wait_buffer_slot()
                     if source.stopped:
+                        await asyncio.sleep(10)
                         return
                     source.on_bytes_fed()
+                    sent += len(chunk)
                     yield chunk
+                if source.stopped or sent < expected:
+                    await asyncio.sleep(10)
             except asyncio.CancelledError:
                 return
+            except Exception:
+                if source.stopped:
+                    await asyncio.sleep(10)
+                    return
+                raise
             finally:
                 if hasattr(gen, "aclose"):
                     try:

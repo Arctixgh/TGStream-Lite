@@ -187,6 +187,7 @@ class ChannelRunner:
                     for t in (wait_viewer, wait_stop):
                         if not t.done():
                             t.cancel()
+                    await asyncio.gather(wait_viewer, wait_stop, return_exceptions=True)
             if not self._stop_event.is_set():
                 LOGGER.info("[%s] Viewer connected; resuming channel", self.channel.cid)
             return not self._stop_event.is_set()

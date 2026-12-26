@@ -141,6 +141,10 @@ async def run_service(settings: Settings) -> None:
         LOGGER.info("Shutting down TGStream-Lite...")
         if not stop_wait_task.done():
             stop_wait_task.cancel()
+            try:
+                await stop_wait_task
+            except BaseException:
+                pass
         await asyncio.gather(*(r.stop() for r in runners), return_exceptions=True)
         await tg.stop()
         server.should_exit = True
