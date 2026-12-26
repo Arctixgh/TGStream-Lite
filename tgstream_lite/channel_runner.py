@@ -152,6 +152,7 @@ class ChannelRunner:
         self.total_videos: int = 0
         self.paused_idle: bool = False
         self._idle_aborted: bool = False
+        self._warmed_up_at: Optional[float] = None
 
     def request_refresh(self) -> None:
         """Signal the runner to check for newly uploaded videos."""
@@ -164,10 +165,12 @@ class ChannelRunner:
         # gets instant playback while FFmpeg wakes up in the background.
         if len(self.hls.window) < min(3, self.hls.list_size):
             return False
+        now = time.monotonic()
+        if self._warmed_up_at is None:
+            self._warmed_up_at = now
         last_seen = self._last_viewer_fn(self.channel.cid)
-        if last_seen <= 0:
-            return True
-        return (time.monotonic() - last_seen) > self._idle_pause_sec
+        ref_ts = max(last_seen, self._warmed_up_at) if last_seen > 0 else self._warmed_up_at
+        return (now - ref_ts) > self._idle_pause_sec
 
     async def _wait_if_idle(self) -> bool:
         """Pause until a viewer requests HLS or stop_event is set. Returns False if stopping."""

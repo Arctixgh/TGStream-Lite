@@ -4,7 +4,7 @@
 
 **Lightweight, self-contained Telegram-to-HLS & IPTV live streamer for low-resource devices**
 
-![Version](https://img.shields.io/badge/version-1.1.4-blue)
+![Version](https://img.shields.io/badge/version-1.1.5-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2F%20MPEG--TS-007808?logo=ffmpeg&logoColor=white)
 
@@ -175,7 +175,7 @@ To reduce disk usage further (e.g., on small SD cards or `tmpfs`), lower `HLS_LI
 - **Live Playlist Refresh (`PLAYLIST_REFRESH_MIN=0`, `/refresh`)**: Trigger `GET` or `POST /refresh` anytime (or set `PLAYLIST_REFRESH_MIN=30`) to append newly uploaded Telegram videos to the active playlist between episodes without interrupting the current stream.
 - **Idle Auto-Pause (`IDLE_PAUSE_SEC=0`)**:
   - `0` *(default)*: Streams continuously 24/7 like live TV with zero startup delay.
-  - `60`–`120` *(recommended for saving CPU/bandwidth)*: Pauses FFmpeg and Telegram downloads 1–2 minutes after the last viewer leaves, and wakes up automatically when a viewer requests `index.m3u8` (~2–5s initial buffer).
+  - `60`–`120` *(recommended for saving CPU/bandwidth)*: Pauses FFmpeg and Telegram downloads 1–2 minutes after the last viewer leaves (and always after buffering at least 3 initial segments), waking up automatically when a viewer requests `index.m3u8`.
   - `300`: Better if you switch channels frequently and want fewer wake-up delays.
   - Avoid values under `30`, since IPTV players buffer ahead and may go >15–20s between segment polls.
 

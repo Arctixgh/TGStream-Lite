@@ -412,6 +412,7 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
                         if idx == 2:
                             # Simulate viewer disappearing > idle_pause_sec ago once buffer is warm
                             registry.last_viewer_at[ch.cid] = 0.0
+                            runner._warmed_up_at = 0.0
                         return seg
 
                     job.next_segment = expire_viewer_after_two_segs  # type: ignore[method-assign]
@@ -419,14 +420,16 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
 
             runner._create_job = fake_job  # type: ignore[method-assign]
             task = runner.start()
+            try:
+                # Pre-buffers hls_list_size (2) segments first, then pauses idle
+                await asyncio.sleep(0.1)
+                self.assertTrue(runner.paused_idle)
+                self.assertEqual(len(runner.hls.window), 2)
+                self.assertEqual(attempts, [0.0])
 
-            # Pre-buffers hls_list_size (2) segments first, then pauses idle
-            await asyncio.sleep(0.1)
-            self.assertTrue(runner.paused_idle)
-            self.assertEqual(len(runner.hls.window), 2)
-            self.assertEqual(attempts, [0.0])
-
-            # Viewer returns -> wakes up and resumes from 4.0s
-            registry.touch_viewer(ch.cid)
-            await asyncio.wait_for(task, timeout=2.0)
-            self.assertEqual(attempts, [0.0, 4.0])
+                # Viewer returns -> wakes up and resumes from 4.0s
+                registry.touch_viewer(ch.cid)
+                await asyncio.wait_for(task, timeout=2.0)
+                self.assertEqual(attempts, [0.0, 4.0])
+            finally:
+                await runner.stop()
