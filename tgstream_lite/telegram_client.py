@@ -110,7 +110,7 @@ class TelegramService:
         me = await self.client.get_me()
         primary_label = getattr(me, "username", None) or getattr(me, "first_name", None) or str(me.id)
         self._primary_slot = _ClientSlot(index=-1, client=self.client, label=str(primary_label))
-        LOGGER.info("Connected to Telegram as %s (id=%s)", primary_label, me.id)
+        LOGGER.debug("Connected to Telegram as %s (id=%s)", primary_label, me.id)
 
         if self.settings.multi_tokens:
             await self._start_workers()
@@ -131,7 +131,7 @@ class TelegramService:
                 await c.start()
                 me = await c.get_me()
                 w_label = getattr(me, "username", None) or str(me.id)
-                LOGGER.info("Worker #%d connected as @%s", idx + 1, w_label)
+                LOGGER.debug("Worker #%d connected as @%s", idx + 1, w_label)
                 return _ClientSlot(index=idx, client=c, label=f"@{w_label}" if getattr(me, "username", None) else str(me.id))
             except Exception as exc:
                 LOGGER.warning("Worker #%d failed to start (%s); skipping", idx + 1, exc)
@@ -145,7 +145,11 @@ class TelegramService:
             *(start_one(i, tok) for i, tok in enumerate(self.settings.multi_tokens))
         )
         self._workers = [slot for slot in results if slot is not None]
-        LOGGER.info("Active worker pool size: %d", len(self._workers))
+        if self._workers:
+            labels = ", ".join(s.label for s in self._workers)
+            LOGGER.info("Workers ready: %d/%d (%s)", len(self._workers), len(self.settings.multi_tokens), labels)
+        else:
+            LOGGER.warning("No worker bots started (0/%d); using primary client", len(self.settings.multi_tokens))
 
     async def stop(self) -> None:
         all_slots = ([self._primary_slot] if self._primary_slot else []) + self._workers

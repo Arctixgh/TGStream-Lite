@@ -10,6 +10,7 @@ from typing import Iterator
 
 import uvicorn
 
+from tgstream_lite import __version__
 from tgstream_lite.channel_runner import ChannelRunner, ResumeStateStore
 from tgstream_lite.config import Settings, configure_logging
 from tgstream_lite.server import StreamRegistry, create_app, get_lan_ip
@@ -28,7 +29,7 @@ def _check_ffmpeg() -> None:
 async def run_service(settings: Settings) -> None:
     _check_ffmpeg()
     settings.validate()
-    LOGGER.info("Starting TGStream-Lite (%s)", settings.safe_summary())
+    LOGGER.info("Starting TGStream-Lite v%s...", __version__)
 
     registry = StreamRegistry(settings)
     app = create_app(registry)
@@ -103,9 +104,32 @@ async def run_service(settings: Settings) -> None:
     public_base = settings.base_url or (
         f"http://{get_lan_ip() or '127.0.0.1'}:{settings.port}"
     )
-    LOGGER.info("IPTV M3U playlist: %s/playlist.m3u", public_base)
+    auth_mode = "user_session" if settings.user_session else "bot_token"
+    primary_label = tg._primary_slot.label if tg._primary_slot else "unknown"
+    workers_str = f"{len(tg._workers)}/{len(settings.multi_tokens)}" if settings.multi_tokens else "0"
+    resume_str = "on" if resume_store is not None else "off"
+    idle_str = f"{settings.idle_pause_sec}s" if settings.idle_pause_sec > 0 else "off"
+    refresh_str = f"{settings.playlist_refresh_min}m" if settings.playlist_refresh_min > 0 else "manual"
+
+    banner_lines = [
+        "",
+        "=" * 64,
+        f"  TGStream-Lite v{__version__}",
+        "=" * 64,
+        f"  Auth     : {auth_mode} ({primary_label}) | Workers: {workers_str}",
+        f"  Mode     : video={settings.hls_video_mode}, audio={settings.hls_audio_mode} | HLS: {settings.hls_time}s x {settings.hls_list_size}",
+        f"  Limits   : transcodes={settings.max_concurrent_transcodes or 'unlim'}, tg_fetches={settings.max_concurrent_tg_fetches or 'unlim'}",
+        f"  Playback : resume={resume_str}, refresh={refresh_str}, idle_pause={idle_str}",
+        "-" * 64,
+        f"  Playlist : {public_base}/playlist.m3u",
+        f"  Status   : {public_base}/status",
+        "  Channels :",
+    ]
     for ch in registry.channels:
-        LOGGER.info("Channel '%s' (%s): %s/hls/%s/index.m3u8", ch.name, ch.cid, public_base, ch.cid)
+        banner_lines.append(f"    * {ch.name} ({ch.cid})")
+        banner_lines.append(f"      {public_base}/hls/{ch.cid}/index.m3u8")
+    banner_lines.append("=" * 64)
+    print("\n".join(banner_lines), flush=True)
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()

@@ -361,7 +361,7 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
                 bot_token="tok",
                 hls_output_dir=tmpdir,
                 hls_time=2,
-                hls_list_size=3,
+                hls_list_size=2,
                 hls_delete_threshold=1,
                 idle_pause_sec=1,
             )
@@ -398,40 +398,35 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
                 job = _FakeJob(
                     f"job_{len(attempts)}",
                     staging,
-                    [("s0.ts", 2.0), ("s1.ts", 2.0)],
+                    [("s0.ts", 2.0), ("s1.ts", 2.0), ("s2.ts", 2.0)],
                     fail=False,
                 )
                 if len(attempts) == 1:
                     orig_next = job.next_segment
                     idx = 0
 
-                    async def expire_viewer_after_first_seg():
+                    async def expire_viewer_after_two_segs():
                         nonlocal idx
                         seg = await orig_next()
                         idx += 1
-                        if idx == 1:
-                            # Simulate viewer disappearing > idle_pause_sec ago
+                        if idx == 2:
+                            # Simulate viewer disappearing > idle_pause_sec ago once buffer is warm
                             registry.last_viewer_at[ch.cid] = 0.0
                         return seg
 
-                    job.next_segment = expire_viewer_after_first_seg  # type: ignore[method-assign]
+                    job.next_segment = expire_viewer_after_two_segs  # type: ignore[method-assign]
                 return job
 
             runner._create_job = fake_job  # type: ignore[method-assign]
             task = runner.start()
 
-            # Initially idle (no viewer yet)
-            await asyncio.sleep(0.05)
-            self.assertTrue(runner.paused_idle)
-            self.assertEqual(attempts, [])
-
-            # First viewer tunes in -> plays 1 segment (2.0s) then goes idle again
-            registry.touch_viewer(ch.cid)
+            # Pre-buffers hls_list_size (2) segments first, then pauses idle
             await asyncio.sleep(0.1)
             self.assertTrue(runner.paused_idle)
+            self.assertEqual(len(runner.hls.window), 2)
             self.assertEqual(attempts, [0.0])
 
-            # Viewer returns -> resumes from 2.0s and finishes
+            # Viewer returns -> wakes up and resumes from 4.0s
             registry.touch_viewer(ch.cid)
             await asyncio.wait_for(task, timeout=2.0)
-            self.assertEqual(attempts, [0.0, 2.0])
+            self.assertEqual(attempts, [0.0, 4.0])

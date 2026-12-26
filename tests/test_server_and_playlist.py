@@ -121,6 +121,8 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(status_payload["channels"]), 2)
             self.assertTrue(status_payload["channels"][0]["has_logo"])
             self.assertTrue(status_payload["channels"][0]["hls"]["active"])
+            self.assertIsNotNone(status_payload["channels"][0]["runner"]["last_viewer_ago"])
+            self.assertIsNone(status_payload["channels"][1]["runner"]["last_viewer_ago"])
 
             status, _, refresh_body = await _asgi_get(app, "/refresh")
             self.assertEqual(status, 200)

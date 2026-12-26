@@ -155,6 +155,7 @@ def create_app(registry: StreamRegistry) -> FastAPI:
         for ch in registry.channels:
             session = registry.hls_sessions.get(ch.cid)
             runner = registry.runners.get(ch.cid)
+            last_viewer_ts = registry.last_viewer_at.get(ch.cid)
             channels_info.append(
                 {
                     "cid": ch.cid,
@@ -170,6 +171,11 @@ def create_app(registry: StreamRegistry) -> FastAPI:
                     "runner": {
                         "total_videos": runner.total_videos if runner else 0,
                         "paused_idle": runner.paused_idle if runner else False,
+                        "last_viewer_ago": (
+                            _format_uptime(time.monotonic() - last_viewer_ts)
+                            if last_viewer_ts is not None
+                            else None
+                        ),
                         "current_msg_id": runner.current_msg_id if runner else None,
                         "current_file_name": runner.current_file_name if runner else None,
                         "current_offset_sec": round(runner.current_elapsed_sec, 1) if runner else 0.0,

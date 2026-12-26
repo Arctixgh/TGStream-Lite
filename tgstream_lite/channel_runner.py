@@ -160,6 +160,10 @@ class ChannelRunner:
     def _is_idle(self) -> bool:
         if self._idle_pause_sec <= 0 or self._last_viewer_fn is None:
             return False
+        # Keep at least 3 segments (or list_size) in the HLS window so a viewer
+        # gets instant playback while FFmpeg wakes up in the background.
+        if len(self.hls.window) < min(3, self.hls.list_size):
+            return False
         last_seen = self._last_viewer_fn(self.channel.cid)
         if last_seen <= 0:
             return True

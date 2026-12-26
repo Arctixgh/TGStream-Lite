@@ -199,12 +199,49 @@ class Settings:
         )
 
 
+class _CleanFormatter(logging.Formatter):
+    """Compact terminal log formatter with optional ANSI colors for TTYs."""
+
+    _LEVEL_COLORS = {
+        "DEBUG": "\033[36m",
+        "INFO": "\033[32m",
+        "WARNING": "\033[33m",
+        "ERROR": "\033[31m",
+        "CRITICAL": "\033[35m",
+    }
+    _RESET = "\033[0m"
+
+    def __init__(self, use_color: bool = False):
+        super().__init__(datefmt="%H:%M:%S")
+        self.use_color = use_color
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = self.formatTime(record, self.datefmt)
+        name = record.name.removeprefix("tgstream_lite.")
+        lvl = record.levelname
+        msg = record.getMessage()
+        if record.exc_info and not record.exc_text:
+            record.exc_text = self.formatException(record.exc_info)
+        if record.exc_text:
+            msg = f"{msg}\n{record.exc_text}"
+        if self.use_color:
+            c = self._LEVEL_COLORS.get(lvl, "")
+            return f"\033[90m{ts}\033[0m | {c}{lvl:<7}{self._RESET} | \033[36m{name:<10}\033[0m | {msg}"
+        return f"{ts} | {lvl:<7} | {name:<10} | {msg}"
+
+
 def configure_logging(level: str = "INFO") -> None:
-    logging.basicConfig(
-        level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s | %(levelname)-7s | %(name)s | %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
+    import sys
+
+    use_color = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
+    handler = logging.StreamHandler()
+    handler.setFormatter(_CleanFormatter(use_color=use_color))
+
+    root = logging.getLogger()
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(getattr(logging, level.upper(), logging.INFO))
+
     # Silence noisy third-party loggers
     logging.getLogger("pyrogram").setLevel(logging.WARNING)
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
