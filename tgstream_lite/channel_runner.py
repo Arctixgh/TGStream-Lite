@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import threading
 import uuid
-from typing import Awaitable, Callable, List, Optional
+from dataclasses import dataclass
+from typing import Awaitable, Callable, Dict, List, Optional
 
 from tgstream_lite.config import ChannelConfig, Settings
 from tgstream_lite.hls import HLSStreamSession
@@ -12,6 +15,83 @@ from tgstream_lite.telegram_client import VideoPost
 from tgstream_lite.transcoder import HLSSegmentJob, MediaSource
 
 LOGGER = logging.getLogger("tgstream_lite.runner")
+
+
+@dataclass(frozen=True)
+class ResumeEntry:
+    msg_id: int
+    offset_sec: float = 0.0
+
+
+class ResumeStateStore:
+    """Thread-safe, atomic JSON store mapping channel ID -> (msg_id, offset_sec)."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._lock = threading.Lock()
+        self._state: Dict[int, ResumeEntry] = self._load()
+
+    def _load(self) -> Dict[int, ResumeEntry]:
+        if not self.path or not os.path.isfile(self.path):
+            return {}
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if not isinstance(raw, dict):
+                return {}
+            out: Dict[int, ResumeEntry] = {}
+            for k, v in raw.items():
+                try:
+                    cid = int(k)
+                    if isinstance(v, dict):
+                        msg_id = int(v["msg_id"])
+                        offset = max(0.0, float(v.get("offset_sec", 0.0)))
+                    else:
+                        msg_id = int(v)
+                        offset = 0.0
+                    out[cid] = ResumeEntry(msg_id=msg_id, offset_sec=offset)
+                except (TypeError, ValueError, KeyError):
+                    continue
+            return out
+        except Exception as exc:
+            LOGGER.warning("Could not read resume state %s (%s); starting fresh", self.path, exc)
+            return {}
+
+    def get(self, cid: int) -> Optional[ResumeEntry]:
+        with self._lock:
+            return self._state.get(cid)
+
+    def set(self, cid: int, msg_id: int, offset_sec: float = 0.0) -> None:
+        clean_offset = round(max(0.0, float(offset_sec)), 1)
+        entry = ResumeEntry(msg_id=msg_id, offset_sec=clean_offset)
+        with self._lock:
+            if self._state.get(cid) == entry:
+                return
+            self._state[cid] = entry
+            payload = {
+                str(k): {"msg_id": v.msg_id, "offset_sec": v.offset_sec}
+                for k, v in self._state.items()
+            }
+            parent = os.path.dirname(os.path.abspath(self.path))
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            tmp_path = f"{self.path}.tmp"
+            try:
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, separators=(",", ":"))
+                os.replace(tmp_path, self.path)
+            except OSError as exc:
+                LOGGER.warning("Could not write resume state %s: %s", self.path, exc)
+
+
+def rotate_posts_from_msg_id(posts: List[VideoPost], msg_id: Optional[int]) -> List[VideoPost]:
+    """Rotate chronological posts so playback resumes at the first post >= msg_id."""
+    if msg_id is None or not posts:
+        return posts
+    for idx, post in enumerate(posts):
+        if post.msg_id >= msg_id:
+            return posts[idx:] + posts[:idx]
+    return posts
 
 
 class ChannelRunner:
@@ -32,6 +112,7 @@ class ChannelRunner:
         transcode_semaphore: Optional[asyncio.Semaphore] = None,
         pace_realtime: bool = True,
         empty_retry_delay: float = 5.0,
+        resume_store: Optional[ResumeStateStore] = None,
     ):
         self.channel = channel
         self.settings = settings
@@ -42,6 +123,7 @@ class ChannelRunner:
         self._unregister_source = unregister_source_fn
         self._transcode_semaphore = transcode_semaphore
         self._empty_retry_delay = empty_retry_delay
+        self._resume_store = resume_store
 
         self.hls = HLSStreamSession(
             cid=channel.cid,
@@ -54,6 +136,10 @@ class ChannelRunner:
         self._stop_event = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
         self._active_job: Optional[HLSSegmentJob] = None
+        self.current_msg_id: Optional[int] = None
+        self.current_file_name: Optional[str] = None
+        self.current_elapsed_sec: float = 0.0
+        self.total_videos: int = 0
 
     def start(self) -> asyncio.Task:
         self._stop_event.clear()
@@ -73,7 +159,7 @@ class ChannelRunner:
                 pass
         await self.hls.stop()
 
-    def _create_job(self, post: VideoPost) -> HLSSegmentJob:
+    def _create_job(self, post: VideoPost, start_offset_sec: float = 0.0) -> HLSSegmentJob:
         job_id = f"{self.channel.cid}_{post.msg_id}_{uuid.uuid4().hex[:8]}"
         staging_root = os.path.join(self.hls.output_dir, "_staging")
         return HLSSegmentJob(
@@ -89,13 +175,28 @@ class ChannelRunner:
             register_source_fn=self._register_source,
             unregister_source_fn=self._unregister_source,
             transcode_semaphore=self._transcode_semaphore,
+            start_offset_sec=start_offset_sec,
         )
 
-    async def _play_post(self, post: VideoPost) -> bool:
+    async def _play_post(
+        self,
+        post: VideoPost,
+        start_offset_sec: float = 0.0,
+        progress_out: Optional[List[float]] = None,
+    ) -> bool:
         """Stream one post into the live HLS session. Returns True if >=1 segment published."""
-        job = self._create_job(post)
+        job = (
+            self._create_job(post, start_offset_sec=start_offset_sec)
+            if start_offset_sec > 0
+            else self._create_job(post)
+        )
         self._active_job = job
+        self.current_msg_id = post.msg_id
+        self.current_file_name = post.file_name
+        self.current_elapsed_sec = max(0.0, start_offset_sec)
         published_any = False
+        elapsed = max(0.0, start_offset_sec)
+        last_saved_elapsed = elapsed
         try:
             job.start()
             while not self._stop_event.is_set():
@@ -109,6 +210,18 @@ class ChannelRunner:
                 )
                 if not ok:
                     break
+                elapsed += seg.duration
+                self.current_elapsed_sec = elapsed
+                if progress_out is not None:
+                    progress_out[0] = elapsed
+                    progress_out[1] = 1.0
+                if self._resume_store is not None and (
+                    not published_any or (elapsed - last_saved_elapsed) >= 15.0
+                ):
+                    await asyncio.to_thread(
+                        self._resume_store.set, self.channel.cid, post.msg_id, elapsed
+                    )
+                    last_saved_elapsed = elapsed
                 published_any = True
             return published_any
         finally:
@@ -116,8 +229,74 @@ class ChannelRunner:
             if self._active_job is job:
                 self._active_job = None
 
+    async def _play_post_with_recovery(self, post: VideoPost, initial_offset: float = 0.0) -> bool:
+        """Play a post with safe fallback on seek failure and one mid-stream stall recovery."""
+        offset = max(0.0, initial_offset)
+        retried_from_zero = False
+        midstream_retries = 0
+
+        while not self._stop_event.is_set():
+            progress = [offset, 0.0]  # [elapsed_sec, published_any_flag]
+            try:
+                ok = await self._play_post(post, start_offset_sec=offset, progress_out=progress)
+                if ok:
+                    return True
+                if offset > 0 and not retried_from_zero and not self._stop_event.is_set():
+                    LOGGER.warning(
+                        "[%s] Seek resume failed for msg=%s at %.1fs; retrying from 0s",
+                        self.channel.cid,
+                        post.msg_id,
+                        offset,
+                    )
+                    offset = 0.0
+                    retried_from_zero = True
+                    continue
+                LOGGER.warning(
+                    "[%s] Skipping msg=%s (%s): produced no segments",
+                    self.channel.cid,
+                    post.msg_id,
+                    post.file_name,
+                )
+                return False
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                published_any = progress[1] > 0
+                if published_any and midstream_retries < 1 and not self._stop_event.is_set():
+                    midstream_retries += 1
+                    offset = progress[0]
+                    LOGGER.warning(
+                        "[%s] Recovering msg=%s mid-stream at %.1fs after error: %s",
+                        self.channel.cid,
+                        post.msg_id,
+                        offset,
+                        exc,
+                    )
+                    continue
+                if not published_any and offset > 0 and not retried_from_zero and not self._stop_event.is_set():
+                    LOGGER.warning(
+                        "[%s] Seek resume failed for msg=%s at %.1fs (%s); retrying from 0s",
+                        self.channel.cid,
+                        post.msg_id,
+                        offset,
+                        exc,
+                    )
+                    offset = 0.0
+                    retried_from_zero = True
+                    continue
+                LOGGER.warning(
+                    "[%s] Skipping failed msg=%s (%s): %s",
+                    self.channel.cid,
+                    post.msg_id,
+                    post.file_name,
+                    exc,
+                )
+                return False
+        return False
+
     async def run(self) -> None:
         await self.hls.start()
+        first_cycle = True
         try:
             while not self._stop_event.is_set():
                 try:
@@ -134,20 +313,31 @@ class ChannelRunner:
                     await self._wait_or_stop(self._empty_retry_delay)
                     continue
 
+                resume_offset = 0.0
+                if first_cycle and self._resume_store is not None:
+                    saved = self._resume_store.get(self.channel.cid)
+                    if saved is not None:
+                        posts = rotate_posts_from_msg_id(posts, saved.msg_id)
+                        if posts[0].msg_id == saved.msg_id and saved.offset_sec > 0:
+                            resume_offset = saved.offset_sec
+                        LOGGER.info(
+                            "[%s] Resuming playlist from msg=%s (offset=%.1fs)",
+                            self.channel.cid,
+                            posts[0].msg_id,
+                            resume_offset,
+                        )
+                first_cycle = False
+                self.total_videos = len(posts)
+
                 LOGGER.info("[%s] Starting playlist loop (%d videos)", self.channel.cid, len(posts))
                 played_in_cycle = 0
                 for post in posts:
                     if self._stop_event.is_set():
                         break
-                    try:
-                        if await self._play_post(post):
-                            played_in_cycle += 1
-                        else:
-                            LOGGER.warning("[%s] Skipping msg=%s (%s): produced no segments", self.channel.cid, post.msg_id, post.file_name)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        LOGGER.warning("[%s] Skipping failed msg=%s (%s): %s", self.channel.cid, post.msg_id, post.file_name, exc)
+                    offset = resume_offset
+                    resume_offset = 0.0
+                    if await self._play_post_with_recovery(post, initial_offset=offset):
+                        played_in_cycle += 1
 
                 if played_in_cycle == 0 and not self._stop_event.is_set():
                     LOGGER.warning("[%s] All %d posts failed in cycle; backing off %.1fs", self.channel.cid, len(posts), self._empty_retry_delay)

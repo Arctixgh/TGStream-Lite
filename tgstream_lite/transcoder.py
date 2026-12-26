@@ -8,7 +8,7 @@ import shutil
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import AsyncGenerator, Callable, Optional, Set, Tuple
+from typing import AsyncGenerator, Callable, List, Optional, Set, Tuple
 
 from tgstream_lite.config import Settings
 
@@ -75,6 +75,7 @@ class HLSSegmentJob:
         register_source_fn: Callable[[str, MediaSource], None],
         unregister_source_fn: Callable[[str], None],
         transcode_semaphore: Optional[asyncio.Semaphore] = None,
+        start_offset_sec: float = 0.0,
     ):
         self.cid = cid
         self.msg_id = msg_id
@@ -86,6 +87,7 @@ class HLSSegmentJob:
         self._register_source = register_source_fn
         self._unregister_source = unregister_source_fn
         self._transcode_semaphore = transcode_semaphore
+        self.start_offset_sec = max(0.0, float(start_offset_sec))
 
         self.segment_queue: asyncio.Queue = asyncio.Queue(
             maxsize=settings.max_buffered_segments
@@ -130,8 +132,8 @@ class HLSSegmentJob:
                 self._slot_event.clear()
                 await asyncio.sleep(0.05)
 
-    async def _probe_codecs(self, input_url: str) -> Tuple[str, str, str]:
-        """Return (video_codec, video_pix_fmt, audio_codec)."""
+    async def _probe_codecs(self, input_url: str) -> Tuple[str, str, List[str]]:
+        """Return (video_codec, video_pix_fmt, audio_codecs)."""
         cmd = [
             "ffprobe",
             "-v", "error",
@@ -172,10 +174,15 @@ class HLSSegmentJob:
 
         vcodec = str(v_streams[0].get("codec_name") or "").lower()
         pix_fmt = str(v_streams[0].get("pix_fmt") or "").lower()
-        acodec = str(a_streams[0].get("codec_name") or "").lower() if a_streams else ""
-        return vcodec, pix_fmt, acodec
+        acodecs = [str(s.get("codec_name") or "").lower() for s in a_streams]
+        return vcodec, pix_fmt, acodecs
 
-    def _decide_modes(self, vcodec: str, pix_fmt: str, acodec: str) -> Tuple[bool, bool]:
+    def _decide_modes(
+        self,
+        vcodec: str,
+        pix_fmt: str,
+        acodecs: List[str],
+    ) -> Tuple[bool, List[bool]]:
         vmode = self.settings.hls_video_mode
         if vmode == "h264":
             transcode_video = True
@@ -187,23 +194,48 @@ class HLSSegmentJob:
 
         amode = self.settings.hls_audio_mode
         if amode == "aac":
-            transcode_audio = True
+            audio_transcodes = [True] * len(acodecs)
         elif amode == "copy":
-            transcode_audio = False
+            audio_transcodes = [False] * len(acodecs)
         else:
-            transcode_audio = bool(acodec) and acodec != "aac"
+            audio_transcodes = [bool(ac) and ac != "aac" for ac in acodecs]
 
-        return transcode_video, transcode_audio
+        return transcode_video, audio_transcodes
+
+    def _build_audio_args(self, audio_transcodes: Optional[List[bool]]) -> List[str]:
+        if audio_transcodes is None or not audio_transcodes:
+            if self.settings.hls_audio_mode == "aac":
+                return ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000"]
+            return ["-c:a", "copy"]
+
+        if all(not t for t in audio_transcodes):
+            return ["-c:a", "copy"]
+        if all(audio_transcodes):
+            return ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000"]
+
+        args: List[str] = []
+        for idx, transcode in enumerate(audio_transcodes):
+            if transcode:
+                args.extend([
+                    f"-c:a:{idx}", "aac",
+                    f"-b:a:{idx}", "128k",
+                    f"-ac:a:{idx}", "2",
+                    f"-ar:a:{idx}", "48000",
+                ])
+            else:
+                args.extend([f"-c:a:{idx}", "copy"])
+        return args
 
     async def _run(self) -> None:
         input_url = f"http://127.0.0.1:{self.local_port}/_internal/media/{self.job_id}"
         acquired_sem = False
         try:
             if self.settings.hls_video_mode == "copy" and self.settings.hls_audio_mode == "copy":
-                transcode_video, transcode_audio = False, False
+                transcode_video = False
+                audio_transcodes: Optional[List[bool]] = None
             else:
-                vcodec, pix_fmt, acodec = await self._probe_codecs(input_url)
-                transcode_video, transcode_audio = self._decide_modes(vcodec, pix_fmt, acodec)
+                vcodec, pix_fmt, acodecs = await self._probe_codecs(input_url)
+                transcode_video, audio_transcodes = self._decide_modes(vcodec, pix_fmt, acodecs)
 
             if transcode_video and self._transcode_semaphore is not None:
                 if self._transcode_semaphore.locked():
@@ -216,14 +248,25 @@ class HLSSegmentJob:
                 await self._transcode_semaphore.acquire()
                 acquired_sem = True
 
+            if audio_transcodes is None or not audio_transcodes:
+                audio_desc = "aac" if self.settings.hls_audio_mode == "aac" else "copy"
+            elif all(not t for t in audio_transcodes):
+                audio_desc = f"copy({len(audio_transcodes)})"
+            elif all(audio_transcodes):
+                audio_desc = f"aac({len(audio_transcodes)})"
+            else:
+                audio_desc = f"mixed({len(audio_transcodes)})"
+
+            offset_desc = f", offset={self.start_offset_sec:.1f}s" if self.start_offset_sec > 0 else ""
             LOGGER.info(
-                "[%s] msg=%s starting FFmpeg (video=%s, audio=%s)",
+                "[%s] msg=%s starting FFmpeg (video=%s, audio=%s%s)",
                 self.cid,
                 self.msg_id,
                 "libx264" if transcode_video else "copy",
-                "aac" if transcode_audio else "copy",
+                audio_desc,
+                offset_desc,
             )
-            rc, stderr_tail = await self._launch_ffmpeg(input_url, transcode_video, transcode_audio)
+            rc, stderr_tail = await self._launch_ffmpeg(input_url, transcode_video, audio_transcodes)
             if self.stopped:
                 return
             if rc != 0:
@@ -243,7 +286,7 @@ class HLSSegmentJob:
         self,
         input_url: str,
         transcode_video: bool,
-        transcode_audio: bool,
+        audio_transcodes: Optional[List[bool]],
     ) -> Tuple[int, str]:
         seg_pattern = Path(self.staging_dir, "seg_%06d.ts").as_posix()
         out_m3u8 = Path(self.playlist_path).as_posix()
@@ -261,11 +304,9 @@ class HLSSegmentJob:
         else:
             vcodec_args = ["-c:v", "copy"]
 
-        acodec_args = (
-            ["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000"]
-            if transcode_audio
-            else ["-c:a", "copy"]
-        )
+        acodec_args = self._build_audio_args(audio_transcodes)
+
+        seek_args = ["-ss", f"{self.start_offset_sec:.3f}"] if self.start_offset_sec > 0 else []
 
         cmd = [
             "ffmpeg",
@@ -274,9 +315,10 @@ class HLSSegmentJob:
             "-err_detect", "ignore_err",
             "-fflags", "+genpts+igndts",
             "-avoid_negative_ts", "make_zero",
+            *seek_args,
             "-i", input_url,
             "-map", "0:v:0",
-            "-map", "0:a:0?",
+            "-map", "0:a?",
             *vcodec_args,
             *acodec_args,
             "-mpegts_start_pid", "0x0100",
@@ -338,7 +380,7 @@ class HLSSegmentJob:
                 elif line and not line.startswith("#"):
                     if line not in seen_files:
                         seg_path = os.path.join(self.staging_dir, line)
-                        if os.path.isfile(seg_path):
+                        if os.path.isfile(seg_path) and os.path.getsize(seg_path) > 0:
                             seen_files.add(line)
                             dur = pending_dur if pending_dur is not None and pending_dur > 0 else float(self.settings.hls_time)
                             await self._push_segment(SegmentItem(path=seg_path, duration=dur))
@@ -362,7 +404,11 @@ class HLSSegmentJob:
 
             if not self.stopped:
                 await scan_playlist()
-            rc = await self._proc.wait()
+            try:
+                rc = await asyncio.wait_for(self._proc.wait(), timeout=10)
+            except asyncio.TimeoutError:
+                await self._kill_proc(self._proc)
+                rc = self._proc.returncode if self._proc.returncode is not None else -1
             await stderr_task
             return rc, " | ".join(stderr_lines[-5:])
         finally:
@@ -393,6 +439,10 @@ class HLSSegmentJob:
                 await self._task
             except BaseException:
                 pass
+        try:
+            self.segment_queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
         await self._cleanup_staging()
 
     async def _cleanup_staging(self) -> None:

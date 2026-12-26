@@ -4,8 +4,9 @@ import asyncio
 import os
 import re
 import socket
+import time
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -57,10 +58,13 @@ class StreamRegistry:
 
     def __init__(self, settings: Settings):
         self.settings = settings
+        self.started_at = time.monotonic()
         self.channels: List[ChannelConfig] = list(settings.channels)
         self.hls_sessions: Dict[int, HLSStreamSession] = {}
+        self.runners: Dict[int, Any] = {}
         self.media_sources: Dict[str, MediaSource] = {}
         self.channel_logos: Dict[int, bytes] = {}
+        self.telegram_service: Optional[Any] = None
 
     def register_media_source(self, job_id: str, source: MediaSource) -> None:
         self.media_sources[job_id] = source
@@ -105,6 +109,64 @@ def create_app(registry: StreamRegistry) -> FastAPI:
                     }
                     for ch in registry.channels
                 ],
+            }
+        )
+
+    @app.get("/status")
+    async def status():
+        tg_info = (
+            registry.telegram_service.status_snapshot()
+            if registry.telegram_service is not None
+            else {"connected": False, "workers_count": 0, "workers": []}
+        )
+        channels_info = []
+        for ch in registry.channels:
+            session = registry.hls_sessions.get(ch.cid)
+            runner = registry.runners.get(ch.cid)
+            channels_info.append(
+                {
+                    "cid": ch.cid,
+                    "name": ch.name,
+                    "hls_url": f"/hls/{ch.cid}/index.m3u8",
+                    "has_logo": ch.cid in registry.channel_logos,
+                    "hls": {
+                        "active": bool(session and session.running),
+                        "media_sequence": session.media_sequence if session else 0,
+                        "discontinuity_sequence": session.discontinuity_sequence if session else 0,
+                        "window_segments": len(session.window) if session else 0,
+                    },
+                    "runner": {
+                        "total_videos": runner.total_videos if runner else 0,
+                        "current_msg_id": runner.current_msg_id if runner else None,
+                        "current_file_name": runner.current_file_name if runner else None,
+                        "current_offset_sec": round(runner.current_elapsed_sec, 1) if runner else 0.0,
+                        "ffmpeg_active": bool(
+                            runner and runner._active_job and not runner._active_job.stopped
+                        ),
+                    },
+                }
+            )
+        return JSONResponse(
+            {
+                "status": "ok",
+                "version": __version__,
+                "uptime_sec": round(time.monotonic() - registry.started_at, 1),
+                "config": {
+                    "port": registry.settings.port,
+                    "hls_time": registry.settings.hls_time,
+                    "hls_list_size": registry.settings.hls_list_size,
+                    "hls_video_mode": registry.settings.hls_video_mode,
+                    "hls_audio_mode": registry.settings.hls_audio_mode,
+                    "max_concurrent_transcodes": registry.settings.max_concurrent_transcodes,
+                    "max_concurrent_tg_fetches": registry.settings.max_concurrent_tg_fetches,
+                    "resume_enabled": bool(
+                        registry.settings.resume_state_file.strip()
+                        and registry.settings.resume_state_file.strip().lower() not in ("none", "off", "false")
+                    ),
+                },
+                "active_media_sources": len(registry.media_sources),
+                "telegram": tg_info,
+                "channels": channels_info,
             }
         )
 

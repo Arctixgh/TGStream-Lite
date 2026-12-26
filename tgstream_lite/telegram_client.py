@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import AsyncGenerator, Dict, List, Optional, Tuple
@@ -34,6 +35,8 @@ class _ClientSlot:
     media_sessions: Dict[int, Session] = field(default_factory=dict)
     session_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     load: int = 0
+    flood_until: float = 0.0
+    label: str = ""
     file_id_cache: OrderedDict[Tuple[int, int], str] = field(default_factory=OrderedDict)
 
     def cache_file_id(self, cid: int, msg_id: int, file_id: str, max_entries: int = 256) -> None:
@@ -105,8 +108,9 @@ class TelegramService:
         self.client = Client(**kwargs)
         await self.client.start()
         me = await self.client.get_me()
-        self._primary_slot = _ClientSlot(index=-1, client=self.client)
-        LOGGER.info("Connected to Telegram as %s (id=%s)", getattr(me, "username", None) or me.first_name, me.id)
+        primary_label = getattr(me, "username", None) or getattr(me, "first_name", None) or str(me.id)
+        self._primary_slot = _ClientSlot(index=-1, client=self.client, label=str(primary_label))
+        LOGGER.info("Connected to Telegram as %s (id=%s)", primary_label, me.id)
 
         if self.settings.multi_tokens:
             await self._start_workers()
@@ -126,8 +130,9 @@ class TelegramService:
             try:
                 await c.start()
                 me = await c.get_me()
-                LOGGER.info("Worker #%d connected as @%s", idx + 1, getattr(me, "username", None) or me.id)
-                return _ClientSlot(index=idx, client=c)
+                w_label = getattr(me, "username", None) or str(me.id)
+                LOGGER.info("Worker #%d connected as @%s", idx + 1, w_label)
+                return _ClientSlot(index=idx, client=c, label=f"@{w_label}" if getattr(me, "username", None) else str(me.id))
             except Exception as exc:
                 LOGGER.warning("Worker #%d failed to start (%s); skipping", idx + 1, exc)
                 try:
@@ -159,6 +164,26 @@ class TelegramService:
         self._primary_slot = None
         self.client = None
 
+    def status_snapshot(self) -> Dict[str, object]:
+        """Return safe runtime status of primary and worker Telegram clients."""
+        now = time.monotonic()
+
+        def slot_info(slot: _ClientSlot) -> Dict[str, object]:
+            return {
+                "label": slot.label or ("primary" if slot.index == -1 else f"worker_{slot.index + 1}"),
+                "load": slot.load,
+                "media_dcs": sorted(slot.media_sessions.keys()),
+                "flood_cooldown_sec": round(max(0.0, slot.flood_until - now), 1),
+            }
+
+        return {
+            "connected": self.client is not None,
+            "auth_mode": "user_session" if self.settings.user_session else "bot_token",
+            "primary": slot_info(self._primary_slot) if self._primary_slot else None,
+            "workers_count": len(self._workers),
+            "workers": [slot_info(w) for w in self._workers],
+        }
+
     def _select_slot(self) -> _ClientSlot:
         if not self._workers:
             if not self._primary_slot:
@@ -167,7 +192,12 @@ class TelegramService:
         n = len(self._workers)
         start_idx = self._rr_cursor % n
         ordered = [self._workers[(start_idx + i) % n] for i in range(n)]
-        chosen = min(ordered, key=lambda s: s.load)
+        now = time.monotonic()
+        ready = [s for s in ordered if s.flood_until <= now]
+        if ready:
+            chosen = min(ready, key=lambda s: s.load)
+        else:
+            chosen = min(ordered, key=lambda s: (s.flood_until, s.load))
         self._rr_cursor = (chosen.index + 1) % n
         return chosen
 
@@ -247,11 +277,17 @@ class TelegramService:
             return high
 
     async def _refresh_file_id(self, slot: _ClientSlot, cid: int, msg_id: int) -> Optional[str]:
-        try:
-            msg = await slot.client.get_messages(cid, msg_id)
-        except FloodWait as exc:
-            await asyncio.sleep(exc.value + 1)
-            msg = await slot.client.get_messages(cid, msg_id)
+        msg = None
+        for attempt in range(3):
+            try:
+                msg = await asyncio.wait_for(slot.client.get_messages(cid, msg_id), timeout=15)
+                break
+            except FloodWait as exc:
+                wait_sec = float(exc.value) + 1.0
+                slot.flood_until = max(slot.flood_until, time.monotonic() + wait_sec)
+                if attempt == 2:
+                    raise
+                await asyncio.sleep(wait_sec)
         post = extract_video_post(cid, msg)
         if not post:
             return None
@@ -368,7 +404,9 @@ class TelegramService:
 
             async def fetch_part(part_offset: int) -> bytes:
                 nonlocal file_id_obj, location
-                for attempt in range(5):
+                err_attempts = 0
+                flood_waits = 0
+                while True:
                     try:
                         if self._tg_fetch_sem is not None:
                             await self._tg_fetch_sem.acquire()
@@ -391,6 +429,9 @@ class TelegramService:
                             if self._tg_fetch_sem is not None:
                                 self._tg_fetch_sem.release()
                     except FloodWait as exc:
+                        flood_waits += 1
+                        wait_sec = float(exc.value) + 1.0
+                        slot.flood_until = max(slot.flood_until, time.monotonic() + wait_sec)
                         LOGGER.warning(
                             "[%s] msg=%s slot=%s FloodWait (%ss)",
                             post.cid,
@@ -398,18 +439,23 @@ class TelegramService:
                             slot.index,
                             exc.value,
                         )
-                        await asyncio.sleep(exc.value + 1)
+                        if flood_waits >= 5:
+                            raise
+                        await asyncio.sleep(wait_sec)
                     except FileReferenceExpired:
+                        err_attempts += 1
+                        if err_attempts >= 5:
+                            raise
                         refreshed = await self._refresh_file_id(slot, post.cid, post.msg_id)
                         if not refreshed:
                             raise
                         file_id_obj = FileId.decode(refreshed)
                         location = self._to_input_location(file_id_obj)
                     except Exception:
-                        if attempt == 4:
+                        err_attempts += 1
+                        if err_attempts >= 5:
                             raise
-                        await asyncio.sleep(0.5 * (attempt + 1))
-                return b""
+                        await asyncio.sleep(0.5 * err_attempts)
 
             queue: asyncio.Queue[Tuple[int, Optional[bytes | Exception]]] = asyncio.Queue(
                 maxsize=prefetch_limit

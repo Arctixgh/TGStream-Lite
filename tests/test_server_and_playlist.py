@@ -105,6 +105,17 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(payload["channels"]), 2)
             self.assertTrue(payload["channels"][0]["active"])
 
+            status, _, status_body = await _asgi_get(app, "/status")
+            self.assertEqual(status, 200)
+            status_payload = json.loads(status_body)
+            self.assertEqual(status_payload["status"], "ok")
+            self.assertIn("uptime_sec", status_payload)
+            self.assertIn("config", status_payload)
+            self.assertIn("telegram", status_payload)
+            self.assertEqual(len(status_payload["channels"]), 2)
+            self.assertTrue(status_payload["channels"][0]["has_logo"])
+            self.assertTrue(status_payload["channels"][0]["hls"]["active"])
+
             # Path traversal rejected
             status, _, _ = await _asgi_get(app, "/hls/..%2Fsecret/index.m3u8")
             self.assertEqual(status, 400)

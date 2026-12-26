@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tgstream_lite.channel_runner import ChannelRunner
+from tgstream_lite.channel_runner import ChannelRunner, ResumeEntry, ResumeStateStore, rotate_posts_from_msg_id
 from tgstream_lite.config import ChannelConfig, Settings
 from tgstream_lite.telegram_client import VideoPost
 from tgstream_lite.transcoder import SegmentItem
@@ -178,3 +178,120 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
             await asyncio.sleep(0.05)
             await runner.stop()
             self.assertFalse(Path(tmpdir, str(ch.cid)).exists())
+
+    async def test_resume_state_rotates_first_cycle_and_persists(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state_file = str(Path(tmpdir) / "resume_state.json")
+            store = ResumeStateStore(state_file)
+            store.set(-10055, 20, 42.5)
+
+            settings = Settings(
+                api_id=1,
+                api_hash="hash",
+                bot_token="tok",
+                hls_output_dir=tmpdir,
+                hls_time=2,
+                hls_list_size=3,
+                hls_delete_threshold=1,
+            )
+            ch = ChannelConfig(cid=-10055, name="ResumeTest")
+            posts = [
+                VideoPost(ch.cid, 10, "f1", "u1", 100, "video/mp4", "10.mp4"),
+                VideoPost(ch.cid, 20, "f2", "u2", 100, "video/mp4", "20.mp4"),
+                VideoPost(ch.cid, 30, "f3", "u3", 100, "video/mp4", "30.mp4"),
+            ]
+            played: list[tuple[int, float]] = []
+            list_calls = 0
+            runner: ChannelRunner
+
+            async def list_videos(cid: int):
+                nonlocal list_calls
+                list_calls += 1
+                if list_calls >= 2:
+                    runner._stop_event.set()
+                return posts
+
+            runner = ChannelRunner(
+                channel=ch,
+                settings=settings,
+                local_port=8080,
+                list_videos_fn=list_videos,
+                stream_range_fn=lambda *a: None,
+                register_source_fn=lambda *a: None,
+                unregister_source_fn=lambda *a: None,
+                pace_realtime=False,
+                empty_retry_delay=0.05,
+                resume_store=store,
+            )
+
+            def fake_job(post: VideoPost, start_offset_sec: float = 0.0):
+                played.append((post.msg_id, start_offset_sec))
+                staging = str(Path(runner.hls.output_dir) / "_staging" / f"job_{post.msg_id}")
+                return _FakeJob(f"job_{post.msg_id}", staging, [("s0.ts", 2.0)], fail=False)
+
+            runner._create_job = fake_job  # type: ignore[method-assign]
+            await runner.run()
+
+            self.assertEqual(played, [(20, 42.5), (30, 0.0), (10, 0.0)])
+            reloaded = ResumeStateStore(state_file)
+            self.assertEqual(reloaded.get(-10055), ResumeEntry(msg_id=10, offset_sec=2.0))
+            self.assertEqual([p.msg_id for p in rotate_posts_from_msg_id(posts, 25)], [30, 10, 20])
+
+    async def test_midstream_stall_recovers_from_elapsed_offset(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = Settings(
+                api_id=1,
+                api_hash="hash",
+                bot_token="tok",
+                hls_output_dir=tmpdir,
+                hls_time=2,
+                hls_list_size=3,
+                hls_delete_threshold=1,
+            )
+            ch = ChannelConfig(cid=-10077, name="MidstreamTest")
+            posts = [VideoPost(ch.cid, 5, "f5", "u5", 100, "video/mp4", "5.mp4")]
+            attempts: list[float] = []
+            runner: ChannelRunner
+
+            async def list_videos(cid: int):
+                if len(attempts) >= 2:
+                    runner._stop_event.set()
+                return posts
+
+            runner = ChannelRunner(
+                channel=ch,
+                settings=settings,
+                local_port=8080,
+                list_videos_fn=list_videos,
+                stream_range_fn=lambda *a: None,
+                register_source_fn=lambda *a: None,
+                unregister_source_fn=lambda *a: None,
+                pace_realtime=False,
+                empty_retry_delay=0.05,
+            )
+
+            def fake_job(post: VideoPost, start_offset_sec: float = 0.0):
+                attempts.append(start_offset_sec)
+                staging = str(Path(runner.hls.output_dir) / "_staging" / f"job_{len(attempts)}")
+                job = _FakeJob(
+                    f"job_{len(attempts)}",
+                    staging,
+                    [("s0.ts", 2.0), ("s1.ts", 2.0)],
+                    fail=False,
+                )
+                if len(attempts) == 1:
+                    orig_next = job.next_segment
+
+                    async def fail_after_segments():
+                        seg = await orig_next()
+                        if seg is None:
+                            raise RuntimeError("ffmpeg stalled for >45s")
+                        return seg
+
+                    job.next_segment = fail_after_segments  # type: ignore[method-assign]
+                return job
+
+            runner._create_job = fake_job  # type: ignore[method-assign]
+            await runner.run()
+
+            self.assertEqual(attempts, [0.0, 4.0])

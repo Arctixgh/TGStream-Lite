@@ -1,14 +1,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import shutil
 import signal
 import sys
+from typing import Iterator
 
 import uvicorn
 
-from tgstream_lite.channel_runner import ChannelRunner
+from tgstream_lite.channel_runner import ChannelRunner, ResumeStateStore
 from tgstream_lite.config import Settings, configure_logging
 from tgstream_lite.server import StreamRegistry, create_app, get_lan_ip
 from tgstream_lite.telegram_client import TelegramService
@@ -37,8 +39,17 @@ async def run_service(settings: Settings) -> None:
         port=settings.port,
         log_level="warning",
         access_log=False,
+        timeout_graceful_shutdown=2,
     )
     server = uvicorn.Server(uv_config)
+
+    @contextlib.contextmanager
+    def _noop_capture_signals() -> Iterator[None]:
+        yield
+
+    # Let run_service own SIGINT/SIGTERM so Ctrl+C triggers graceful teardown
+    # instead of uvicorn re-raising SIGINT into asyncio.run() on exit.
+    server.capture_signals = _noop_capture_signals  # type: ignore[method-assign]
     server_task = asyncio.create_task(server.serve(), name="uvicorn")
 
     # Wait briefly for uvicorn socket bind
@@ -47,10 +58,18 @@ async def run_service(settings: Settings) -> None:
 
     tg = TelegramService(settings)
     await tg.start()
+    registry.telegram_service = tg
 
     transcode_sem = (
         asyncio.Semaphore(settings.max_concurrent_transcodes)
         if settings.max_concurrent_transcodes > 0
+        else None
+    )
+
+    resume_path = settings.resume_state_file.strip()
+    resume_store = (
+        ResumeStateStore(resume_path)
+        if resume_path and resume_path.lower() not in ("none", "off", "false")
         else None
     )
 
@@ -70,8 +89,10 @@ async def run_service(settings: Settings) -> None:
             register_source_fn=registry.register_media_source,
             unregister_source_fn=registry.unregister_media_source,
             transcode_semaphore=transcode_sem,
+            resume_store=resume_store,
         )
         registry.hls_sessions[ch.cid] = runner.hls
+        registry.runners[ch.cid] = runner
         runners.append(runner)
         runner.start()
 
@@ -84,29 +105,60 @@ async def run_service(settings: Settings) -> None:
 
     stop_event = asyncio.Event()
     loop = asyncio.get_running_loop()
+
+    def _loop_exception_handler(cur_loop: asyncio.AbstractEventLoop, context: dict) -> None:
+        exc = context.get("exception")
+        if isinstance(exc, ConnectionResetError) and getattr(exc, "winerror", None) == 10054:
+            return
+        cur_loop.default_exception_handler(context)
+
+    loop.set_exception_handler(_loop_exception_handler)
+    prev_handlers: dict[int, object] = {}
+
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
             loop.add_signal_handler(sig, stop_event.set)
         except NotImplementedError:
-            pass
+            try:
+                prev_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, lambda _s, _f: loop.call_soon_threadsafe(stop_event.set))
+            except (ValueError, OSError):
+                pass
 
+    stop_wait_task = asyncio.create_task(stop_event.wait(), name="stop_wait")
     try:
-        done, _ = await asyncio.wait(
-            [asyncio.create_task(stop_event.wait()), server_task],
+        await asyncio.wait(
+            [stop_wait_task, server_task],
             return_when=asyncio.FIRST_COMPLETED,
         )
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
     finally:
         LOGGER.info("Shutting down TGStream-Lite...")
+        if not stop_wait_task.done():
+            stop_wait_task.cancel()
         await asyncio.gather(*(r.stop() for r in runners), return_exceptions=True)
         await tg.stop()
         server.should_exit = True
         if not server_task.done():
             try:
-                await asyncio.wait_for(server_task, timeout=5)
+                await asyncio.wait_for(server_task, timeout=6)
             except Exception:
                 server_task.cancel()
+                try:
+                    await server_task
+                except BaseException:
+                    pass
+        else:
+            try:
+                server_task.exception()
+            except BaseException:
+                pass
+        for sig, prev in prev_handlers.items():
+            try:
+                signal.signal(sig, prev)  # type: ignore[arg-type]
+            except (ValueError, OSError):
+                pass
 
 
 def main() -> int:

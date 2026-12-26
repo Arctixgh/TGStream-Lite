@@ -19,6 +19,8 @@ dist/
 
 # Runtime HLS output & staging
 hls/
+resume_state.json
+resume_state.json.tmp
 
 # OS & editor files
 .DS_Store
