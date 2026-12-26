@@ -111,24 +111,29 @@ async def run_service(settings: Settings) -> None:
     idle_str = f"{settings.idle_pause_sec}s" if settings.idle_pause_sec > 0 else "off"
     refresh_str = f"{settings.playlist_refresh_min}m" if settings.playlist_refresh_min > 0 else "manual"
 
+    width = max(36, min(58, shutil.get_terminal_size((44, 24)).columns))
+    bar = "=" * width
+    sep = "-" * width
+
     banner_lines = [
         "",
-        "=" * 64,
+        bar,
         f"  TGStream-Lite v{__version__}",
-        "=" * 64,
-        f"  Auth     : {auth_mode} ({primary_label}) | Workers: {workers_str}",
-        f"  Mode     : video={settings.hls_video_mode}, audio={settings.hls_audio_mode} | HLS: {settings.hls_time}s x {settings.hls_list_size}",
-        f"  Limits   : transcodes={settings.max_concurrent_transcodes or 'unlim'}, tg_fetches={settings.max_concurrent_tg_fetches or 'unlim'}",
-        f"  Playback : resume={resume_str}, refresh={refresh_str}, idle_pause={idle_str}",
-        "-" * 64,
-        f"  Playlist : {public_base}/playlist.m3u",
-        f"  Status   : {public_base}/status",
-        "  Channels :",
+        bar,
+        f"  Auth   : {auth_mode} ({primary_label})",
+        f"  Workers: {workers_str}",
+        f"  Mode   : {settings.hls_video_mode}/{settings.hls_audio_mode} | HLS {settings.hls_time}s x {settings.hls_list_size}",
+        f"  Limits : tc={settings.max_concurrent_transcodes or 'unlim'}, tg={settings.max_concurrent_tg_fetches or 'unlim'}",
+        f"  State  : resume={resume_str}, refresh={refresh_str}, idle={idle_str}",
+        sep,
+        f"  M3U    : {public_base}/playlist.m3u",
+        f"  Status : {public_base}/status",
+        "  Channels:",
     ]
     for ch in registry.channels:
-        banner_lines.append(f"    * {ch.name} ({ch.cid})")
-        banner_lines.append(f"      {public_base}/hls/{ch.cid}/index.m3u8")
-    banner_lines.append("=" * 64)
+        banner_lines.append(f"  * {ch.name} ({ch.cid})")
+        banner_lines.append(f"    {public_base}/hls/{ch.cid}/index.m3u8")
+    banner_lines.append(bar)
     print("\n".join(banner_lines), flush=True)
 
     stop_event = asyncio.Event()

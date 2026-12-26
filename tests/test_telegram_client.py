@@ -26,6 +26,10 @@ class TestTelegramWorkerCooldown(unittest.TestCase):
         chosen = svc._select_slot()
         self.assertEqual(chosen.index, 1)
 
+    def test_session_workdir_memory_mode(self) -> None:
+        svc_mem = TelegramService(Settings(api_id=1, api_hash="h", bot_token="t", session_dir="memory"))
+        self.assertIsNone(svc_mem._session_workdir())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -104,6 +104,7 @@ class Settings:
     resume_state_file: str = "resume_state.json"
     playlist_refresh_min: int = 0
     idle_pause_sec: int = 0
+    session_dir: str = "sessions"
 
     max_buffered_segments: int = 4
     tg_chunk_size_kb: int = 512
@@ -161,6 +162,7 @@ class Settings:
             resume_state_file=_env_str("RESUME_STATE_FILE", "resume_state.json"),
             playlist_refresh_min=_env_int("PLAYLIST_REFRESH_MIN", 0, minimum=0),
             idle_pause_sec=_env_int("IDLE_PAUSE_SEC", 0, minimum=0),
+            session_dir=_env_str("SESSION_DIR", "sessions"),
             max_buffered_segments=_env_int("MAX_BUFFERED_SEGMENTS", 4, minimum=1),
             tg_chunk_size_kb=_env_int("TG_CHUNK_SIZE_KB", 512, minimum=64),
             tg_prefetch_chunks=_env_int("TG_PREFETCH_CHUNKS", 3, minimum=1),
@@ -200,7 +202,7 @@ class Settings:
 
 
 class _CleanFormatter(logging.Formatter):
-    """Compact terminal log formatter with optional ANSI colors for TTYs."""
+    """Compact, Termux-friendly terminal log formatter with optional TTY colors."""
 
     _LEVEL_COLORS = {
         "DEBUG": "\033[36m",
@@ -208,6 +210,20 @@ class _CleanFormatter(logging.Formatter):
         "WARNING": "\033[33m",
         "ERROR": "\033[31m",
         "CRITICAL": "\033[35m",
+    }
+    _LEVEL_SHORT = {
+        "DEBUG": "DBG",
+        "INFO": "INF",
+        "WARNING": "WRN",
+        "ERROR": "ERR",
+        "CRITICAL": "CRT",
+    }
+    _NAME_SHORT = {
+        "main": "main",
+        "telegram": "tg",
+        "hls": "hls",
+        "runner": "run",
+        "transcoder": "ff",
     }
     _RESET = "\033[0m"
 
@@ -217,8 +233,10 @@ class _CleanFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         ts = self.formatTime(record, self.datefmt)
-        name = record.name.removeprefix("tgstream_lite.")
+        raw_name = record.name.removeprefix("tgstream_lite.")
+        name = self._NAME_SHORT.get(raw_name, raw_name[:4])
         lvl = record.levelname
+        short_lvl = self._LEVEL_SHORT.get(lvl, lvl[:3])
         msg = record.getMessage()
         if record.exc_info and not record.exc_text:
             record.exc_text = self.formatException(record.exc_info)
@@ -226,8 +244,8 @@ class _CleanFormatter(logging.Formatter):
             msg = f"{msg}\n{record.exc_text}"
         if self.use_color:
             c = self._LEVEL_COLORS.get(lvl, "")
-            return f"\033[90m{ts}\033[0m | {c}{lvl:<7}{self._RESET} | \033[36m{name:<10}\033[0m | {msg}"
-        return f"{ts} | {lvl:<7} | {name:<10} | {msg}"
+            return f"\033[90m{ts}\033[0m {c}{short_lvl}\033[0m \033[36m{name:<4}\033[0m | {msg}"
+        return f"{ts} {short_lvl} {name:<4} | {msg}"
 
 
 def configure_logging(level: str = "INFO") -> None:

@@ -4,7 +4,7 @@
 
 **Lightweight, self-contained Telegram-to-HLS & IPTV live streamer for low-resource devices**
 
-![Version](https://img.shields.io/badge/version-1.1.3-blue)
+![Version](https://img.shields.io/badge/version-1.1.4-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2F%20MPEG--TS-007808?logo=ffmpeg&logoColor=white)
 
@@ -105,6 +105,7 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 | `RESUME_STATE_FILE` | `resume_state.json` | Tiny JSON file remembering last played `msg_id` and elapsed `offset_sec` per channel (`off` to disable) |
 | `PLAYLIST_REFRESH_MIN` | `0` | Periodic check in minutes for newly uploaded channel videos (`0` = manual `/refresh` only) |
 | `IDLE_PAUSE_SEC` | `0` | Auto-pause channel after N seconds without HLS viewers (`0` = continuously live) |
+| `SESSION_DIR` | `sessions` | Directory to cache bot `.session` files across restarts (`memory` or `off` to disable) |
 
 </details>
 

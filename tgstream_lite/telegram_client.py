@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -90,20 +91,34 @@ class TelegramService:
             else None
         )
 
+    def _session_workdir(self) -> Optional[str]:
+        raw = (self.settings.session_dir or "").strip()
+        if not raw or raw.lower() in ("none", "off", "false", "memory"):
+            return None
+        os.makedirs(raw, exist_ok=True)
+        return raw
+
     async def start(self) -> None:
+        workdir = self._session_workdir()
         kwargs: Dict = {
             "name": "tgstream_lite",
             "api_id": self.settings.api_id,
             "api_hash": self.settings.api_hash,
-            "in_memory": True,
             "no_updates": True,
             "workers": 4,
             "sleep_threshold": 30,
         }
         if self.settings.user_session:
             kwargs["session_string"] = self.settings.user_session
+            kwargs["in_memory"] = True
         else:
             kwargs["bot_token"] = self.settings.bot_token
+            if workdir:
+                kwargs["name"] = "primary_bot"
+                kwargs["workdir"] = workdir
+                kwargs["in_memory"] = False
+            else:
+                kwargs["in_memory"] = True
 
         self.client = Client(**kwargs)
         await self.client.start()
@@ -116,17 +131,25 @@ class TelegramService:
             await self._start_workers()
 
     async def _start_workers(self) -> None:
+        workdir = self._session_workdir()
+
         async def start_one(idx: int, token: str) -> Optional[_ClientSlot]:
-            c = Client(
-                name=f"tgstream_lite_worker_{idx + 1}",
-                api_id=self.settings.api_id,
-                api_hash=self.settings.api_hash,
-                bot_token=token,
-                in_memory=True,
-                no_updates=True,
-                workers=2,
-                sleep_threshold=30,
-            )
+            c_kwargs: Dict = {
+                "name": f"worker{idx + 1}",
+                "api_id": self.settings.api_id,
+                "api_hash": self.settings.api_hash,
+                "bot_token": token,
+                "no_updates": True,
+                "workers": 2,
+                "sleep_threshold": 30,
+            }
+            if workdir:
+                c_kwargs["workdir"] = workdir
+                c_kwargs["in_memory"] = False
+            else:
+                c_kwargs["in_memory"] = True
+
+            c = Client(**c_kwargs)
             try:
                 await c.start()
                 me = await c.get_me()
