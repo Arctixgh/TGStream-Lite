@@ -1,0 +1,25 @@
+# Environment & secrets
+.env
+*.session
+*.session-journal
+
+# Virtual environments
+.venv/
+venv/
+
+# Python caches & build artifacts
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+.pytest_cache/
+build/
+dist/
+*.egg-info/
+
+# Runtime HLS output & staging
+hls/
+
+# OS & editor files
+.DS_Store
+Thumbs.db

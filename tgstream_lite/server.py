@@ -1,0 +1,263 @@
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+import socket
+from pathlib import Path
+from typing import Dict, List, Optional, Set
+
+from fastapi import FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, Response, StreamingResponse
+
+from tgstream_lite import __version__
+from tgstream_lite.config import ChannelConfig, Settings
+from tgstream_lite.hls import HLSStreamSession
+from tgstream_lite.transcoder import MediaSource
+
+_SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
+
+
+def get_lan_ip() -> str | None:
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    return None
+
+
+def build_m3u_playlist(
+    channels: List[ChannelConfig],
+    base_url: str,
+    logo_cids: Optional[Set[int]] = None,
+) -> str:
+    """Build a standard IPTV-compatible M3U playlist for all configured channels."""
+    base = base_url.rstrip("/")
+    lines = ["#EXTM3U"]
+    for ch in channels:
+        clean_name = ch.name.replace("\r", " ").replace("\n", " ").strip() or f"Channel {ch.cid}"
+        safe_attr = clean_name.replace('"', "'")
+        stream_url = f"{base}/hls/{ch.cid}/index.m3u8"
+        logo_attr = f' tvg-logo="{base}/channel/{ch.cid}/logo"' if (logo_cids and ch.cid in logo_cids) else ""
+        lines.append(
+            f'#EXTINF:-1 tvg-id="{ch.cid}" tvg-name="{safe_attr}"{logo_attr} group-title="TGStream-Lite",{clean_name}'
+        )
+        lines.append(stream_url)
+    return "\n".join(lines) + "\n"
+
+
+class StreamRegistry:
+    """Shared runtime state between channel runners and the HTTP server."""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.channels: List[ChannelConfig] = list(settings.channels)
+        self.hls_sessions: Dict[int, HLSStreamSession] = {}
+        self.media_sources: Dict[str, MediaSource] = {}
+        self.channel_logos: Dict[int, bytes] = {}
+
+    def register_media_source(self, job_id: str, source: MediaSource) -> None:
+        self.media_sources[job_id] = source
+
+    def unregister_media_source(self, job_id: str) -> None:
+        self.media_sources.pop(job_id, None)
+
+    def update_channel_name(self, cid: int, name: str) -> None:
+        self.channels = [
+            ChannelConfig(cid=c.cid, name=name) if c.cid == cid else c
+            for c in self.channels
+        ]
+
+    def set_channel_logo(self, cid: int, logo_bytes: bytes) -> None:
+        if logo_bytes:
+            self.channel_logos[cid] = logo_bytes
+
+
+def create_app(registry: StreamRegistry) -> FastAPI:
+    app = FastAPI(title="TGStream-Lite", version=__version__)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_methods=["GET", "HEAD", "OPTIONS"],
+        allow_headers=["Range", "Accept", "Content-Type"],
+    )
+
+    @app.get("/health")
+    async def health():
+        return JSONResponse(
+            {
+                "status": "ok",
+                "version": __version__,
+                "channels": [
+                    {
+                        "cid": ch.cid,
+                        "name": ch.name,
+                        "hls_url": f"/hls/{ch.cid}/index.m3u8",
+                        "active": bool(
+                            (s := registry.hls_sessions.get(ch.cid)) and s.running
+                        ),
+                    }
+                    for ch in registry.channels
+                ],
+            }
+        )
+
+    @app.get("/playlist.m3u")
+    async def playlist_m3u(request: Request):
+        if registry.settings.base_url:
+            base = registry.settings.base_url
+        else:
+            req_base = str(request.base_url).rstrip("/")
+            if "127.0.0.1" in req_base or "localhost" in req_base:
+                lan_ip = get_lan_ip()
+                base = f"http://{lan_ip}:{registry.settings.port}" if lan_ip else req_base
+            else:
+                base = req_base
+
+        body = build_m3u_playlist(
+            registry.channels,
+            base,
+            logo_cids=set(registry.channel_logos.keys()),
+        )
+        return Response(
+            content=body,
+            media_type="audio/x-mpegurl; charset=utf-8",
+            headers={
+                "Content-Disposition": 'inline; filename="playlist.m3u"',
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+        )
+
+    @app.get("/channel/{cid}/logo")
+    async def channel_logo(cid: int):
+        data = registry.channel_logos.get(cid)
+        if not data:
+            raise HTTPException(status_code=404, detail="Logo not found")
+        return Response(
+            content=data,
+            media_type="image/jpeg",
+            headers={"Cache-Control": "public, max-age=3600"},
+        )
+
+    @app.get("/hls/{cid}/{file_name}")
+    async def hls_file(cid: str, file_name: str):
+        if not _SAFE_NAME_RE.match(cid) or not _SAFE_NAME_RE.match(file_name):
+            raise HTTPException(status_code=400, detail="Invalid path")
+
+        if file_name == "index.m3u8":
+            try:
+                session = registry.hls_sessions.get(int(cid))
+            except ValueError:
+                session = None
+            if session and session.latest_playlist:
+                return Response(
+                    content=session.latest_playlist,
+                    media_type="application/vnd.apple.mpegurl",
+                    headers={
+                        "Cache-Control": "no-cache, no-store, must-revalidate",
+                        "Pragma": "no-cache",
+                        "Expires": "0",
+                    },
+                )
+
+        path = Path(registry.settings.hls_output_dir) / cid / file_name
+        if not path.is_file():
+            raise HTTPException(status_code=404, detail="Not found")
+
+        try:
+            data = await asyncio.to_thread(path.read_bytes)
+        except OSError:
+            raise HTTPException(status_code=404, detail="Segment unavailable")
+
+        if file_name.endswith(".m3u8"):
+            return Response(
+                content=data,
+                media_type="application/vnd.apple.mpegurl",
+                headers={
+                    "Cache-Control": "no-cache, no-store, must-revalidate",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
+                },
+            )
+        if file_name.endswith(".ts"):
+            return Response(
+                content=data,
+                media_type="video/mp2t",
+                headers={"Cache-Control": "public, max-age=60"},
+            )
+        return Response(content=data, media_type="application/octet-stream")
+
+    @app.get("/_internal/media/{job_id}")
+    @app.head("/_internal/media/{job_id}")
+    async def internal_media(job_id: str, request: Request):
+        source = registry.media_sources.get(job_id)
+        if not source or source.file_size <= 0:
+            raise HTTPException(status_code=404, detail="Media source not found")
+
+        file_size = source.file_size
+        start = 0
+        end = file_size - 1
+        status_code = 200
+        range_header = request.headers.get("range")
+
+        if range_header:
+            match = _RANGE_RE.match(range_header.strip())
+            if not match:
+                raise HTTPException(status_code=416, detail="Invalid range")
+            start = int(match.group(1))
+            end = int(match.group(2)) if match.group(2) else file_size - 1
+            end = min(end, file_size - 1)
+            if start >= file_size or start > end:
+                raise HTTPException(
+                    status_code=416,
+                    detail="Range not satisfiable",
+                    headers={"Content-Range": f"bytes */{file_size}"},
+                )
+            status_code = 206
+
+        headers = {
+            "Accept-Ranges": "bytes",
+            "Content-Length": str(end - start + 1),
+            "Content-Type": source.mime_type,
+        }
+        if status_code == 206:
+            headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+
+        if request.method == "HEAD":
+            return Response(status_code=status_code, headers=headers)
+
+        async def body_stream():
+            gen = source.stream_range(start, end)
+            try:
+                async for chunk in gen:
+                    if source.stopped:
+                        return
+                    if not source._probing:
+                        await source.wait_buffer_slot()
+                    if source.stopped:
+                        return
+                    source.on_bytes_fed()
+                    yield chunk
+            except asyncio.CancelledError:
+                return
+            finally:
+                if hasattr(gen, "aclose"):
+                    try:
+                        await gen.aclose()
+                    except Exception:
+                        pass
+
+        return StreamingResponse(
+            body_stream(),
+            status_code=status_code,
+            headers=headers,
+            media_type=source.mime_type,
+        )
+
+    return app
