@@ -1,3 +1,3 @@
 """TGStream-Lite: Lightweight Telegram-to-HLS & IPTV streamer."""
 
-__version__ = "1.1.6"
+__version__ = "1.1.7"

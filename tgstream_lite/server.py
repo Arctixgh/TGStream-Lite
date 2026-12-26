@@ -106,7 +106,7 @@ class StreamRegistry:
 
     def update_channel_name(self, cid: int, name: str) -> None:
         self.channels = [
-            ChannelConfig(cid=c.cid, name=name) if c.cid == cid else c
+            ChannelConfig(cid=c.cid, name=name, shuffle=c.shuffle) if c.cid == cid else c
             for c in self.channels
         ]
 
@@ -162,6 +162,9 @@ def create_app(registry: StreamRegistry) -> FastAPI:
                     "name": ch.name,
                     "hls_url": f"/hls/{ch.cid}/index.m3u8",
                     "has_logo": ch.cid in registry.channel_logos,
+                    "shuffle": (
+                        ch.shuffle if ch.shuffle is not None else registry.settings.hls_shuffle
+                    ),
                     "hls": {
                         "active": bool(session and session.running),
                         "media_sequence": session.media_sequence if session else 0,

@@ -122,6 +122,7 @@ class ChannelRunner:
     ):
         self.channel = channel
         self.settings = settings
+        self._shuffle: bool = channel.shuffle if channel.shuffle is not None else settings.hls_shuffle
         self.local_port = local_port
         self._list_videos = list_videos_fn
         self._stream_range = stream_range_fn
@@ -380,7 +381,7 @@ class ChannelRunner:
         known_ids = {p.msg_id for p in posts}
         added = [p for p in latest if p.msg_id not in known_ids]
         if added:
-            if self.settings.hls_shuffle:
+            if self._shuffle:
                 remaining = posts[next_idx:] + added
                 random.shuffle(remaining)
                 posts[next_idx:] = remaining
@@ -452,7 +453,7 @@ class ChannelRunner:
                             resume_offset,
                         )
 
-                if self.settings.hls_shuffle and len(posts) > 1:
+                if self._shuffle and len(posts) > 1:
                     if resumed_first:
                         tail = posts[1:]
                         random.shuffle(tail)
@@ -472,7 +473,7 @@ class ChannelRunner:
                     self.channel.cid,
                     len(posts),
                     self.settings.hls_loop_all,
-                    self.settings.hls_shuffle,
+                    self._shuffle,
                 )
                 played_in_cycle = 0
                 idx = 0

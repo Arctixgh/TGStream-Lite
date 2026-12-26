@@ -85,6 +85,7 @@ class TelegramService:
         self._primary_slot: Optional[_ClientSlot] = None
         self._workers: List[_ClientSlot] = []
         self._rr_cursor: int = 0
+        self._history_lock = asyncio.Lock()
         self._tg_fetch_sem: Optional[asyncio.Semaphore] = (
             asyncio.Semaphore(settings.max_concurrent_tg_fetches)
             if settings.max_concurrent_tg_fetches > 0
@@ -260,32 +261,44 @@ class TelegramService:
             raise RuntimeError("Telegram client is not started")
 
         posts: List[VideoPost] = []
-        if self.settings.user_session:
-            async for msg in self.client.get_chat_history(cid):
-                post = extract_video_post(cid, msg)
-                if post:
-                    posts.append(post)
-            posts.reverse()
-            return posts
+        async with self._history_lock:
+            if self.settings.user_session:
+                offset_id = 0
+                while True:
+                    try:
+                        kwargs: Dict = {"offset_id": offset_id} if offset_id else {}
+                        async for msg in self.client.get_chat_history(cid, **kwargs):
+                            msg_id = int(getattr(msg, "id", 0) or 0)
+                            if msg_id > 0:
+                                offset_id = msg_id
+                            post = extract_video_post(cid, msg)
+                            if post:
+                                posts.append(post)
+                        break
+                    except FloodWait as exc:
+                        LOGGER.warning("[%s] FloodWait (%ss) while scanning chat history", cid, exc.value)
+                        await asyncio.sleep(exc.value + 1)
+                posts.reverse()
+                return posts
 
-        last_id = await self._find_latest_message_id(cid)
-        if last_id <= 0:
-            return posts
+            last_id = await self._find_latest_message_id(cid)
+            if last_id <= 0:
+                return posts
 
-        batch_size = 200
-        for start_id in range(1, last_id + 1, batch_size):
-            ids = list(range(start_id, min(start_id + batch_size, last_id + 1)))
-            try:
-                msgs = await self.client.get_messages(cid, ids, replies=0)
-            except FloodWait as exc:
-                LOGGER.warning("[%s] FloodWait (%ss) while scanning messages", cid, exc.value)
-                await asyncio.sleep(exc.value + 1)
-                msgs = await self.client.get_messages(cid, ids, replies=0)
-            for msg in msgs:
-                post = extract_video_post(cid, msg)
-                if post:
-                    posts.append(post)
-        return posts
+            batch_size = 200
+            for start_id in range(1, last_id + 1, batch_size):
+                ids = list(range(start_id, min(start_id + batch_size, last_id + 1)))
+                try:
+                    msgs = await self.client.get_messages(cid, ids, replies=0)
+                except FloodWait as exc:
+                    LOGGER.warning("[%s] FloodWait (%ss) while scanning messages", cid, exc.value)
+                    await asyncio.sleep(exc.value + 1)
+                    msgs = await self.client.get_messages(cid, ids, replies=0)
+                for msg in msgs:
+                    post = extract_video_post(cid, msg)
+                    if post:
+                        posts.append(post)
+            return posts
 
     async def _find_latest_message_id(self, cid: int) -> int:
         assert self.client is not None
@@ -391,6 +404,15 @@ class TelegramService:
             slot.media_sessions[dc_id] = session
             return session
 
+    async def _drop_media_session(self, slot: _ClientSlot, dc_id: int) -> None:
+        async with slot.session_lock:
+            session = slot.media_sessions.pop(dc_id, None)
+        if session is not None:
+            try:
+                await asyncio.wait_for(session.stop(), timeout=5)
+            except Exception:
+                pass
+
     @staticmethod
     def _to_input_location(file_id: FileId) -> raw.types.InputDocumentFileLocation:
         if file_id.file_type == FileType.PHOTO:
@@ -480,6 +502,7 @@ class TelegramService:
                         location = self._to_input_location(file_id_obj)
                     except Exception:
                         err_attempts += 1
+                        await self._drop_media_session(slot, file_id_obj.dc_id)
                         if err_attempts >= 5:
                             raise
                         await asyncio.sleep(0.5 * err_attempts)

@@ -48,6 +48,22 @@ def _env_str(name: str, default: str = "") -> str:
 class ChannelConfig:
     cid: int
     name: str
+    shuffle: Optional[bool] = None
+
+
+def parse_channel_id_set(raw: str, env_name: str = "CHANNELS") -> set[int]:
+    """Parse a comma-separated list of channel IDs (ignoring optional ':Name' suffixes)."""
+    cids: set[int] = set()
+    for token in (raw or "").split(","):
+        item = token.strip()
+        if not item:
+            continue
+        id_part = item.split(":", 1)[0].strip() if ":" in item else item
+        try:
+            cids.add(int(id_part))
+        except ValueError as exc:
+            raise ValueError(f"Invalid channel ID in {env_name}: {id_part!r}") from exc
+    return cids
 
 
 def parse_channels(raw: str) -> List[ChannelConfig]:
@@ -135,6 +151,17 @@ class Settings:
         hls_loop_all = "loop" in hls_mode
         hls_shuffle = "shuffle" in hls_mode
 
+        shuffle_cids = parse_channel_id_set(_env_str("HLS_SHUFFLE_CHANNELS", ""), "HLS_SHUFFLE_CHANNELS")
+        order_cids = parse_channel_id_set(_env_str("HLS_ORDER_CHANNELS", ""), "HLS_ORDER_CHANNELS")
+        channels = [
+            ChannelConfig(
+                cid=ch.cid,
+                name=ch.name,
+                shuffle=False if ch.cid in order_cids else (True if ch.cid in shuffle_cids else None),
+            )
+            for ch in parse_channels(_env_str("CHANNELS", ""))
+        ]
+
         base_url = _env_str("BASE_URL", "").rstrip("/")
         log_level = _env_str("LOG_LEVEL", "INFO").upper()
         if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
@@ -154,7 +181,7 @@ class Settings:
             bot_token=_env_str("BOT_TOKEN", ""),
             user_session=_env_str("USER_SESSION", ""),
             multi_tokens=[tok for _, tok in numbered_tokens],
-            channels=parse_channels(_env_str("CHANNELS", "")),
+            channels=channels,
             host=_env_str("HOST", "0.0.0.0") or "0.0.0.0",
             port=_env_int("PORT", 8080, minimum=1),
             base_url=base_url,
