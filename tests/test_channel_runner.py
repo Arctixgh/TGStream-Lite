@@ -295,3 +295,142 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
             await runner.run()
 
             self.assertEqual(attempts, [0.0, 4.0])
+
+    async def test_request_refresh_appends_new_videos_mid_cycle(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = Settings(
+                api_id=1,
+                api_hash="hash",
+                bot_token="tok",
+                hls_output_dir=tmpdir,
+                hls_time=2,
+                hls_list_size=3,
+                hls_delete_threshold=1,
+            )
+            ch = ChannelConfig(cid=-10088, name="RefreshTest")
+            initial = [VideoPost(ch.cid, 1, "f1", "u1", 100, "video/mp4", "1.mp4")]
+            updated = [
+                VideoPost(ch.cid, 1, "f1", "u1", 100, "video/mp4", "1.mp4"),
+                VideoPost(ch.cid, 2, "f2", "u2", 100, "video/mp4", "2.mp4"),
+            ]
+            played: list[int] = []
+            list_calls = 0
+            runner: ChannelRunner
+
+            async def list_videos(cid: int):
+                nonlocal list_calls
+                list_calls += 1
+                if list_calls == 1:
+                    return list(initial)
+                if list_calls == 2:
+                    return list(updated)
+                runner._stop_event.set()
+                return list(updated)
+
+            runner = ChannelRunner(
+                channel=ch,
+                settings=settings,
+                local_port=8080,
+                list_videos_fn=list_videos,
+                stream_range_fn=lambda *a: None,
+                register_source_fn=lambda *a: None,
+                unregister_source_fn=lambda *a: None,
+                pace_realtime=False,
+                empty_retry_delay=0.05,
+            )
+
+            def fake_job(post: VideoPost):
+                played.append(post.msg_id)
+                if post.msg_id == 1 and len(played) == 1:
+                    runner.request_refresh()
+                staging = str(Path(runner.hls.output_dir) / "_staging" / f"job_{post.msg_id}")
+                return _FakeJob(f"job_{post.msg_id}", staging, [("s0.ts", 2.0)], fail=False)
+
+            runner._create_job = fake_job  # type: ignore[method-assign]
+            await runner.run()
+
+            self.assertEqual(played, [1, 2])
+
+    async def test_idle_pause_and_viewer_wakeup(self):
+        from tgstream_lite.server import StreamRegistry
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings = Settings(
+                api_id=1,
+                api_hash="hash",
+                bot_token="tok",
+                hls_output_dir=tmpdir,
+                hls_time=2,
+                hls_list_size=3,
+                hls_delete_threshold=1,
+                idle_pause_sec=1,
+            )
+            ch = ChannelConfig(cid=-10066, name="IdleTest")
+            registry = StreamRegistry(settings)
+            posts = [VideoPost(ch.cid, 7, "f7", "u7", 100, "video/mp4", "7.mp4")]
+            attempts: list[float] = []
+            runner: ChannelRunner
+
+            async def list_videos(cid: int):
+                if len(attempts) >= 2:
+                    runner._stop_event.set()
+                return posts
+
+            runner = ChannelRunner(
+                channel=ch,
+                settings=settings,
+                local_port=8080,
+                list_videos_fn=list_videos,
+                stream_range_fn=lambda *a: None,
+                register_source_fn=lambda *a: None,
+                unregister_source_fn=lambda *a: None,
+                pace_realtime=False,
+                empty_retry_delay=0.05,
+                idle_pause_sec=1,
+                last_viewer_fn=registry.get_last_viewer,
+                viewer_event=registry.get_viewer_event(ch.cid),
+            )
+
+            def fake_job(post: VideoPost, start_offset_sec: float = 0.0):
+                attempts.append(start_offset_sec)
+                staging = str(Path(runner.hls.output_dir) / "_staging" / f"job_{len(attempts)}")
+                job = _FakeJob(
+                    f"job_{len(attempts)}",
+                    staging,
+                    [("s0.ts", 2.0), ("s1.ts", 2.0)],
+                    fail=False,
+                )
+                if len(attempts) == 1:
+                    orig_next = job.next_segment
+                    idx = 0
+
+                    async def expire_viewer_after_first_seg():
+                        nonlocal idx
+                        seg = await orig_next()
+                        idx += 1
+                        if idx == 1:
+                            # Simulate viewer disappearing > idle_pause_sec ago
+                            registry.last_viewer_at[ch.cid] = 0.0
+                        return seg
+
+                    job.next_segment = expire_viewer_after_first_seg  # type: ignore[method-assign]
+                return job
+
+            runner._create_job = fake_job  # type: ignore[method-assign]
+            task = runner.start()
+
+            # Initially idle (no viewer yet)
+            await asyncio.sleep(0.05)
+            self.assertTrue(runner.paused_idle)
+            self.assertEqual(attempts, [])
+
+            # First viewer tunes in -> plays 1 segment (2.0s) then goes idle again
+            registry.touch_viewer(ch.cid)
+            await asyncio.sleep(0.1)
+            self.assertTrue(runner.paused_idle)
+            self.assertEqual(attempts, [0.0])
+
+            # Viewer returns -> resumes from 2.0s and finishes
+            registry.touch_viewer(ch.cid)
+            await asyncio.wait_for(task, timeout=2.0)
+            self.assertEqual(attempts, [0.0, 2.0])

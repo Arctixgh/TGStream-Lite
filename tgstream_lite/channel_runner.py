@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Dict, List, Optional
@@ -113,6 +114,10 @@ class ChannelRunner:
         pace_realtime: bool = True,
         empty_retry_delay: float = 5.0,
         resume_store: Optional[ResumeStateStore] = None,
+        playlist_refresh_min: int = 0,
+        idle_pause_sec: int = 0,
+        last_viewer_fn: Optional[Callable[[int], float]] = None,
+        viewer_event: Optional[asyncio.Event] = None,
     ):
         self.channel = channel
         self.settings = settings
@@ -124,6 +129,10 @@ class ChannelRunner:
         self._transcode_semaphore = transcode_semaphore
         self._empty_retry_delay = empty_retry_delay
         self._resume_store = resume_store
+        self._playlist_refresh_sec = max(0, playlist_refresh_min) * 60.0
+        self._idle_pause_sec = max(0, idle_pause_sec)
+        self._last_viewer_fn = last_viewer_fn
+        self._viewer_event = viewer_event
 
         self.hls = HLSStreamSession(
             cid=channel.cid,
@@ -134,12 +143,55 @@ class ChannelRunner:
             pace_realtime=pace_realtime,
         )
         self._stop_event = asyncio.Event()
+        self._refresh_event = asyncio.Event()
         self._task: Optional[asyncio.Task] = None
         self._active_job: Optional[HLSSegmentJob] = None
         self.current_msg_id: Optional[int] = None
         self.current_file_name: Optional[str] = None
         self.current_elapsed_sec: float = 0.0
         self.total_videos: int = 0
+        self.paused_idle: bool = False
+        self._idle_aborted: bool = False
+
+    def request_refresh(self) -> None:
+        """Signal the runner to check for newly uploaded videos."""
+        self._refresh_event.set()
+
+    def _is_idle(self) -> bool:
+        if self._idle_pause_sec <= 0 or self._last_viewer_fn is None:
+            return False
+        last_seen = self._last_viewer_fn(self.channel.cid)
+        if last_seen <= 0:
+            return True
+        return (time.monotonic() - last_seen) > self._idle_pause_sec
+
+    async def _wait_if_idle(self) -> bool:
+        """Pause until a viewer requests HLS or stop_event is set. Returns False if stopping."""
+        if not self._is_idle() or self._viewer_event is None:
+            return not self._stop_event.is_set()
+        self.paused_idle = True
+        LOGGER.info("[%s] Channel idle (>%ds without viewers); pausing stream", self.channel.cid, self._idle_pause_sec)
+        try:
+            while not self._stop_event.is_set() and self._is_idle():
+                self._viewer_event.clear()
+                if not self._is_idle():
+                    break
+                wait_viewer = asyncio.create_task(self._viewer_event.wait())
+                wait_stop = asyncio.create_task(self._stop_event.wait())
+                try:
+                    await asyncio.wait(
+                        [wait_viewer, wait_stop],
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    for t in (wait_viewer, wait_stop):
+                        if not t.done():
+                            t.cancel()
+            if not self._stop_event.is_set():
+                LOGGER.info("[%s] Viewer connected; resuming channel", self.channel.cid)
+            return not self._stop_event.is_set()
+        finally:
+            self.paused_idle = False
 
     def start(self) -> asyncio.Task:
         self._stop_event.clear()
@@ -197,9 +249,13 @@ class ChannelRunner:
         published_any = False
         elapsed = max(0.0, start_offset_sec)
         last_saved_elapsed = elapsed
+        self._idle_aborted = False
         try:
             job.start()
             while not self._stop_event.is_set():
+                if self._is_idle():
+                    self._idle_aborted = True
+                    break
                 seg = await job.next_segment()
                 if seg is None:
                     break
@@ -236,9 +292,18 @@ class ChannelRunner:
         midstream_retries = 0
 
         while not self._stop_event.is_set():
+            if not await self._wait_if_idle():
+                return False
             progress = [offset, 0.0]  # [elapsed_sec, published_any_flag]
             try:
                 ok = await self._play_post(post, start_offset_sec=offset, progress_out=progress)
+                if self._idle_aborted and not self._stop_event.is_set():
+                    offset = progress[0]
+                    if self._resume_store is not None and progress[1] > 0:
+                        await asyncio.to_thread(
+                            self._resume_store.set, self.channel.cid, post.msg_id, offset
+                        )
+                    continue
                 if ok:
                     return True
                 if offset > 0 and not retried_from_zero and not self._stop_event.is_set():
@@ -294,11 +359,29 @@ class ChannelRunner:
                 return False
         return False
 
+    async def _append_new_posts(self, posts: List[VideoPost]) -> None:
+        """Append newly uploaded videos without disrupting playback."""
+        try:
+            latest = await self._list_videos(self.channel.cid)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            LOGGER.warning("[%s] Playlist refresh failed: %s", self.channel.cid, exc)
+            return
+        known_ids = {p.msg_id for p in posts}
+        added = [p for p in latest if p.msg_id not in known_ids]
+        if added:
+            posts.extend(added)
+            self.total_videos = len(posts)
+            LOGGER.info("[%s] Added %d new video(s) to active playlist (total=%d)", self.channel.cid, len(added), len(posts))
+
     async def run(self) -> None:
         await self.hls.start()
         first_cycle = True
         try:
             while not self._stop_event.is_set():
+                if not await self._wait_if_idle():
+                    break
                 try:
                     posts = await self._list_videos(self.channel.cid)
                 except asyncio.CancelledError:
@@ -328,12 +411,24 @@ class ChannelRunner:
                         )
                 first_cycle = False
                 self.total_videos = len(posts)
+                last_refresh_at = time.monotonic()
 
                 LOGGER.info("[%s] Starting playlist loop (%d videos)", self.channel.cid, len(posts))
                 played_in_cycle = 0
-                for post in posts:
-                    if self._stop_event.is_set():
+                idx = 0
+                while (idx < len(posts) or self._refresh_event.is_set()) and not self._stop_event.is_set():
+                    if self._refresh_event.is_set() or (
+                        self._playlist_refresh_sec > 0
+                        and (time.monotonic() - last_refresh_at) >= self._playlist_refresh_sec
+                    ):
+                        self._refresh_event.clear()
+                        last_refresh_at = time.monotonic()
+                        await self._append_new_posts(posts)
+                    if idx >= len(posts):
                         break
+
+                    post = posts[idx]
+                    idx += 1
                     offset = resume_offset
                     resume_offset = 0.0
                     if await self._play_post_with_recovery(post, initial_offset=offset):

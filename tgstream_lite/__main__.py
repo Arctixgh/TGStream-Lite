@@ -90,6 +90,10 @@ async def run_service(settings: Settings) -> None:
             unregister_source_fn=registry.unregister_media_source,
             transcode_semaphore=transcode_sem,
             resume_store=resume_store,
+            playlist_refresh_min=settings.playlist_refresh_min,
+            idle_pause_sec=settings.idle_pause_sec,
+            last_viewer_fn=registry.get_last_viewer,
+            viewer_event=registry.get_viewer_event(ch.cid),
         )
         registry.hls_sessions[ch.cid] = runner.hls
         registry.runners[ch.cid] = runner

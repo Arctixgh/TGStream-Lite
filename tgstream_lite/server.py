@@ -65,6 +65,24 @@ class StreamRegistry:
         self.media_sources: Dict[str, MediaSource] = {}
         self.channel_logos: Dict[int, bytes] = {}
         self.telegram_service: Optional[Any] = None
+        self.last_viewer_at: Dict[int, float] = {}
+        self.viewer_events: Dict[int, asyncio.Event] = {}
+
+    def get_viewer_event(self, cid: int) -> asyncio.Event:
+        ev = self.viewer_events.get(cid)
+        if ev is None:
+            ev = asyncio.Event()
+            self.viewer_events[cid] = ev
+        return ev
+
+    def get_last_viewer(self, cid: int) -> float:
+        return self.last_viewer_at.get(cid, 0.0)
+
+    def touch_viewer(self, cid: int) -> None:
+        self.last_viewer_at[cid] = time.monotonic()
+        ev = self.viewer_events.get(cid)
+        if ev is not None:
+            ev.set()
 
     def register_media_source(self, job_id: str, source: MediaSource) -> None:
         self.media_sources[job_id] = source
@@ -137,6 +155,7 @@ def create_app(registry: StreamRegistry) -> FastAPI:
                     },
                     "runner": {
                         "total_videos": runner.total_videos if runner else 0,
+                        "paused_idle": runner.paused_idle if runner else False,
                         "current_msg_id": runner.current_msg_id if runner else None,
                         "current_file_name": runner.current_file_name if runner else None,
                         "current_offset_sec": round(runner.current_elapsed_sec, 1) if runner else 0.0,
@@ -163,12 +182,23 @@ def create_app(registry: StreamRegistry) -> FastAPI:
                         registry.settings.resume_state_file.strip()
                         and registry.settings.resume_state_file.strip().lower() not in ("none", "off", "false")
                     ),
+                    "playlist_refresh_min": registry.settings.playlist_refresh_min,
+                    "idle_pause_sec": registry.settings.idle_pause_sec,
                 },
                 "active_media_sources": len(registry.media_sources),
                 "telegram": tg_info,
                 "channels": channels_info,
             }
         )
+
+    @app.get("/refresh")
+    @app.post("/refresh")
+    async def refresh_playlists():
+        refreshed: List[int] = []
+        for cid, runner in registry.runners.items():
+            runner.request_refresh()
+            refreshed.append(cid)
+        return JSONResponse({"status": "ok", "refreshed_channels": refreshed})
 
     @app.get("/playlist.m3u")
     async def playlist_m3u(request: Request):
@@ -212,11 +242,16 @@ def create_app(registry: StreamRegistry) -> FastAPI:
         if not _SAFE_NAME_RE.match(cid) or not _SAFE_NAME_RE.match(file_name):
             raise HTTPException(status_code=400, detail="Invalid path")
 
+        try:
+            cid_int: Optional[int] = int(cid)
+        except ValueError:
+            cid_int = None
+
+        if cid_int is not None:
+            registry.touch_viewer(cid_int)
+
         if file_name == "index.m3u8":
-            try:
-                session = registry.hls_sessions.get(int(cid))
-            except ValueError:
-                session = None
+            session = registry.hls_sessions.get(cid_int) if cid_int is not None else None
             if session and session.latest_playlist:
                 return Response(
                     content=session.latest_playlist,

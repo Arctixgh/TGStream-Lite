@@ -102,6 +102,8 @@ class Settings:
     ffmpeg_preset: str = "veryfast"
     ffmpeg_threads: int = 0
     resume_state_file: str = "resume_state.json"
+    playlist_refresh_min: int = 0
+    idle_pause_sec: int = 0
 
     max_buffered_segments: int = 4
     tg_chunk_size_kb: int = 512
@@ -157,6 +159,8 @@ class Settings:
             ffmpeg_preset=_env_str("FFMPEG_PRESET", "veryfast") or "veryfast",
             ffmpeg_threads=_env_int("FFMPEG_THREADS", 0, minimum=0),
             resume_state_file=_env_str("RESUME_STATE_FILE", "resume_state.json"),
+            playlist_refresh_min=_env_int("PLAYLIST_REFRESH_MIN", 0, minimum=0),
+            idle_pause_sec=_env_int("IDLE_PAUSE_SEC", 0, minimum=0),
             max_buffered_segments=_env_int("MAX_BUFFERED_SEGMENTS", 4, minimum=1),
             tg_chunk_size_kb=_env_int("TG_CHUNK_SIZE_KB", 512, minimum=64),
             tg_prefetch_chunks=_env_int("TG_PREFETCH_CHUNKS", 3, minimum=1),

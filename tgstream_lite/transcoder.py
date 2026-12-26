@@ -280,7 +280,7 @@ class HLSSegmentJob:
         finally:
             if acquired_sem and self._transcode_semaphore is not None:
                 self._transcode_semaphore.release()
-            await self._cleanup_staging()
+            self._stop_source()
 
     async def _launch_ffmpeg(
         self,
@@ -445,9 +445,12 @@ class HLSSegmentJob:
             pass
         await self._cleanup_staging()
 
-    async def _cleanup_staging(self) -> None:
+    def _stop_source(self) -> None:
         self.source.stopped = True
         self._unregister_source(self.job_id)
+
+    async def _cleanup_staging(self) -> None:
+        self._stop_source()
         try:
             if os.path.exists(self.staging_dir):
                 await asyncio.to_thread(shutil.rmtree, self.staging_dir, True)

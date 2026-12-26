@@ -21,6 +21,7 @@ Reads video posts from one or more Telegram channels in chronological order, loo
 - **Multi-Audio Track Support** — Maps all audio tracks (`-map 0:a?`) into MPEG-TS HLS segments and copies or transcodes each track independently in `auto` mode.
 - **Gapless Transitions** — Rebases MPEG-TS PTS/PCR timestamps and continuity counters across matching-layout videos, emitting `#EXT-X-DISCONTINUITY` only when stream layouts change.
 - **Lightweight Playlist Resume** — Persists the last played `msg_id` and elapsed `offset_sec` per channel in a tiny JSON file (`RESUME_STATE_FILE`, default `resume_state.json`) and resumes via fast FFmpeg input seeking with automatic fallback to `0s`.
+- **Live Playlist Refresh & Optional Idle Pause** — Picks up newly uploaded Telegram videos mid-cycle via `/refresh` or `PLAYLIST_REFRESH_MIN`, and optionally pauses unwatched channels via `IDLE_PAUSE_SEC` (default `0` = continuously live).
 - **Multi-Bot Worker Pool** — Optional `MULTI_TOKEN1`, `MULTI_TOKEN2`, ... workers distribute Telegram chunk downloads across bot clients with automatic fallback to the primary client.
 - **Channel Metadata & Logos** — Resolves Telegram channel titles and profile photos for `/playlist.m3u` (`tvg-name`, `tvg-logo`) and `/channel/{cid}/logo`.
 - **Fault-Tolerant & Clean Shutdown** — Channels run independently, skip corrupt/unplayable posts without disrupting other channels, and clean up `hls/` segments and subprocesses on `Ctrl+C`.
@@ -102,6 +103,8 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 | `FFMPEG_STALL_TIMEOUT_SEC` | `45` | Timeout before restarting a stalled `ffmpeg` process |
 | `LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) |
 | `RESUME_STATE_FILE` | `resume_state.json` | Tiny JSON file remembering last played `msg_id` and elapsed `offset_sec` per channel (`off` to disable) |
+| `PLAYLIST_REFRESH_MIN` | `0` | Periodic check in minutes for newly uploaded channel videos (`0` = manual `/refresh` only) |
+| `IDLE_PAUSE_SEC` | `0` | Auto-pause channel after N seconds without HLS viewers (`0` = continuously live) |
 
 </details>
 
@@ -118,6 +121,7 @@ Assuming `HOST=0.0.0.0`, `PORT=8080`, and server LAN IP `192.168.1.50`:
 | `/channel/{cid}/logo` | Channel profile photo (JPEG) | `http://192.168.1.50:8080/channel/-1001234567890/logo` |
 | `/health` | Basic health & active channels JSON | `http://192.168.1.50:8080/health` |
 | `/status` | Detailed runtime status (clients, workers, channels, config) | `http://192.168.1.50:8080/status` |
+| `/refresh` | Trigger immediate check for newly uploaded videos (`GET`/`POST`) | `http://192.168.1.50:8080/refresh` |
 
 > [!NOTE]
 > Set `BASE_URL=http://192.168.1.50:8080` (or your reverse-proxy HTTPS URL) in `.env` so `/playlist.m3u` always emits reachable URLs for other devices.
@@ -163,6 +167,16 @@ With defaults (`HLS_LIST_SIZE=6`, `HLS_DELETE_THRESHOLD=2`, `MAX_BUFFERED_SEGMEN
 `12 segments * 4s * 250 KB/s ≈ 12 MB per channel`.
 
 To reduce disk usage further (e.g., on small SD cards or `tmpfs`), lower `HLS_LIST_SIZE` (e.g. `4`), `HLS_DELETE_THRESHOLD` (`1`), `MAX_BUFFERED_SEGMENTS` (`2`), and `HLS_TIME` (`2`).
+
+### Playback Modes (Resume, Refresh & Idle Auto-Pause)
+
+- **Resume (`RESUME_STATE_FILE=resume_state.json`)**: Saves the current `msg_id` and elapsed `offset_sec` every ~15 seconds so restarts resume near where playback left off via fast FFmpeg input seeking (with automatic fallback to `0s` if seeking fails). Set `RESUME_STATE_FILE=off` to always start from the first video.
+- **Live Playlist Refresh (`PLAYLIST_REFRESH_MIN=0`, `/refresh`)**: Trigger `GET` or `POST /refresh` anytime (or set `PLAYLIST_REFRESH_MIN=30`) to append newly uploaded Telegram videos to the active playlist between episodes without interrupting the current stream.
+- **Idle Auto-Pause (`IDLE_PAUSE_SEC=0`)**:
+  - `0` *(default)*: Streams continuously 24/7 like live TV with zero startup delay.
+  - `60`–`120` *(recommended for saving CPU/bandwidth)*: Pauses FFmpeg and Telegram downloads 1–2 minutes after the last viewer leaves, and wakes up automatically when a viewer requests `index.m3u8` (~2–5s initial buffer).
+  - `300`: Better if you switch channels frequently and want fewer wake-up delays.
+  - Avoid values under `30`, since IPTV players buffer ahead and may go >15–20s between segment polls.
 
 ---
 
