@@ -35,13 +35,79 @@ def _env_int(name: str, default: int, minimum: int = 0) -> int:
     if not raw:
         return default
     try:
-        return max(minimum, int(raw))
+        value = int(raw)
     except ValueError:
+        logging.getLogger(__name__).warning("Invalid %s=%r; using %d.", name, raw, default)
         return default
+    if value < minimum:
+        logging.getLogger(__name__).warning(
+            "Invalid %s=%r; minimum is %d, using %d.",
+            name,
+            raw,
+            minimum,
+            minimum,
+        )
+        return minimum
+    return value
 
 
 def _env_str(name: str, default: str = "") -> str:
     return os.getenv(name, default).strip()
+
+
+def _env_choice(name: str, default: str, choices: set[str]) -> str:
+    value = _env_str(name, default).lower()
+    canonical_choices = {choice.lower(): choice for choice in choices}
+    if value not in canonical_choices:
+        logging.getLogger(__name__).warning(
+            "Invalid %s=%r; using %r.",
+            name,
+            value,
+            default,
+        )
+        return default
+    return canonical_choices[value]
+
+
+def _env_hls_mode(raw: str) -> str:
+    value = raw.strip().lower()
+    if not value:
+        return "loop"
+
+    tokens = [token.strip() for token in value.split(",") if token.strip()]
+    if tokens == ["once"]:
+        tokens = ["none"]
+    token_set = set(tokens)
+    if (
+        not tokens
+        or token_set - {"loop", "shuffle", "none"}
+        or ("none" in token_set and len(token_set) != 1)
+    ):
+        logging.getLogger(__name__).warning(
+            "Invalid HLS_MODE=%r; using 'loop'.",
+            raw,
+        )
+        return "loop"
+    if "none" in tokens:
+        return "none"
+    if set(tokens) == {"loop", "shuffle"}:
+        return "loop,shuffle"
+    if tokens == ["shuffle"]:
+        return "shuffle"
+    return "loop"
+
+
+def _env_multi_tokens() -> List[str]:
+    numbered_tokens: List[tuple[int, str]] = []
+    for key, value in os.environ.items():
+        if not key.startswith("MULTI_TOKEN"):
+            continue
+        suffix = key[len("MULTI_TOKEN"):]
+        token = value.strip()
+        if suffix.isdigit() and token:
+            numbered_tokens.append((int(suffix), token))
+    numbered_tokens.sort(key=lambda item: item[0])
+    return [token for _, token in numbered_tokens]
 
 
 @dataclass(frozen=True)
@@ -60,9 +126,12 @@ def parse_channel_id_set(raw: str, env_name: str = "CHANNELS") -> set[int]:
             continue
         id_part = item.split(":", 1)[0].strip() if ":" in item else item
         try:
-            cids.add(int(id_part))
+            cid = int(id_part)
         except ValueError as exc:
             raise ValueError(f"Invalid channel ID in {env_name}: {id_part!r}") from exc
+        if cid >= 0:
+            raise ValueError(f"Invalid channel ID in {env_name}: {id_part!r}")
+        cids.add(cid)
     return cids
 
 
@@ -89,6 +158,8 @@ def parse_channels(raw: str) -> List[ChannelConfig]:
             cid = int(id_part)
         except ValueError as exc:
             raise ValueError(f"Invalid channel ID in CHANNELS: {id_part!r}") from exc
+        if cid >= 0:
+            raise ValueError(f"Invalid channel ID in CHANNELS: {id_part!r}")
         if cid in seen:
             continue
         seen.add(cid)
@@ -139,15 +210,9 @@ class Settings:
     def from_env(cls, env_path: Optional[str | Path] = None) -> "Settings":
         load_dotenv_file(env_path)
 
-        video_mode = _env_str("HLS_VIDEO_MODE", "auto").lower()
-        if video_mode not in ("auto", "copy", "h264"):
-            video_mode = "auto"
-
-        audio_mode = _env_str("HLS_AUDIO_MODE", "auto").lower()
-        if audio_mode not in ("auto", "copy", "aac"):
-            audio_mode = "auto"
-
-        hls_mode = _env_str("HLS_MODE", "loop").lower() or "loop"
+        video_mode = _env_choice("HLS_VIDEO_MODE", "auto", {"auto", "copy", "h264"})
+        audio_mode = _env_choice("HLS_AUDIO_MODE", "auto", {"auto", "copy", "aac"})
+        hls_mode = _env_hls_mode(_env_str("HLS_MODE", "loop"))
         hls_loop_all = "loop" in hls_mode
         hls_shuffle = "shuffle" in hls_mode
 
@@ -163,24 +228,18 @@ class Settings:
         ]
 
         base_url = _env_str("BASE_URL", "").rstrip("/")
-        log_level = _env_str("LOG_LEVEL", "INFO").upper()
-        if log_level not in ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"):
-            log_level = "INFO"
-
-        numbered_tokens: List[tuple[int, str]] = []
-        for k, v in os.environ.items():
-            if k.startswith("MULTI_TOKEN") and v.strip():
-                suffix = k[len("MULTI_TOKEN"):]
-                if suffix.isdigit():
-                    numbered_tokens.append((int(suffix), v.strip()))
-        numbered_tokens.sort(key=lambda item: item[0])
+        log_level = _env_choice(
+            "LOG_LEVEL",
+            "INFO",
+            {"DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"},
+        ).upper()
 
         return cls(
             api_id=_env_int("API_ID", 0, minimum=0),
             api_hash=_env_str("API_HASH", ""),
             bot_token=_env_str("BOT_TOKEN", ""),
             user_session=_env_str("USER_SESSION", ""),
-            multi_tokens=[tok for _, tok in numbered_tokens],
+            multi_tokens=_env_multi_tokens(),
             channels=channels,
             host=_env_str("HOST", "0.0.0.0") or "0.0.0.0",
             port=_env_int("PORT", 8080, minimum=1),
@@ -292,9 +351,15 @@ def configure_logging(level: str = "INFO") -> None:
     use_color = hasattr(sys.stderr, "isatty") and sys.stderr.isatty()
     handler = logging.StreamHandler()
     handler.setFormatter(_CleanFormatter(use_color=use_color))
+    handler.name = "tgstream_lite"
 
     root = logging.getLogger()
-    root.handlers.clear()
+    for existing in root.handlers[:]:
+        if existing.name == "tgstream_lite" or isinstance(
+            getattr(existing, "formatter", None),
+            _CleanFormatter,
+        ):
+            root.removeHandler(existing)
     root.addHandler(handler)
     root.setLevel(getattr(logging, level.upper(), logging.INFO))
 

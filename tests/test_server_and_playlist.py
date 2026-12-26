@@ -3,7 +3,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from tgstream_lite.config import ChannelConfig, Settings, parse_channels
+from tgstream_lite.config import (
+    ChannelConfig,
+    Settings,
+    parse_channel_id_set,
+    parse_channels,
+)
 from tgstream_lite.hls import HLSStreamSession
 from tgstream_lite.server import StreamRegistry, _format_uptime, build_m3u_playlist, create_app
 
@@ -48,6 +53,12 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(parsed[0], ChannelConfig(-1001, "News"))
         self.assertEqual(parsed[1], ChannelConfig(-1002, "Channel -1002"))
         self.assertEqual(parsed[2], ChannelConfig(-1003, "Sports"))
+
+    def test_parse_channel_ids_reject_positive_ids(self):
+        with self.assertRaisesRegex(ValueError, "Invalid channel ID"):
+            parse_channels("1001:Invalid")
+        with self.assertRaisesRegex(ValueError, "Invalid channel ID"):
+            parse_channel_id_set("0")
 
     def test_build_m3u_playlist(self):
         channels = [
@@ -141,8 +152,10 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
             ("loop", "loop", True, False),
             ("shuffle", "shuffle", False, True),
             ("loop,shuffle", "loop,shuffle", True, True),
-            ("LOOP_SHUFFLE", "loop_shuffle", True, True),
+            ("LOOP_SHUFFLE", "loop", True, False),
             ("none", "none", False, False),
+            ("once", "none", False, False),
+            ("loop,invalid", "loop", True, False),
         ]
         for raw, expected_mode, expected_loop, expected_shuffle in cases:
             with patch.dict(os.environ, {"HLS_MODE": raw}, clear=False):
