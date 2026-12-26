@@ -367,6 +367,7 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
             )
             ch = ChannelConfig(cid=-10066, name="IdleTest")
             registry = StreamRegistry(settings)
+            registry.last_viewer_at[ch.cid] = 0.0
             posts = [VideoPost(ch.cid, 7, "f7", "u7", 100, "video/mp4", "7.mp4")]
             attempts: list[float] = []
             runner: ChannelRunner

@@ -21,6 +21,20 @@ _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
 
 
+def _format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: List[str] = []
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if secs or not parts:
+        parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
 def get_lan_ip() -> str | None:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
@@ -76,7 +90,7 @@ class StreamRegistry:
         return ev
 
     def get_last_viewer(self, cid: int) -> float:
-        return self.last_viewer_at.get(cid, 0.0)
+        return self.last_viewer_at.get(cid, self.started_at)
 
     def touch_viewer(self, cid: int) -> None:
         self.last_viewer_at[cid] = time.monotonic()
@@ -169,7 +183,7 @@ def create_app(registry: StreamRegistry) -> FastAPI:
             {
                 "status": "ok",
                 "version": __version__,
-                "uptime_sec": round(time.monotonic() - registry.started_at, 1),
+                "uptime": _format_uptime(time.monotonic() - registry.started_at),
                 "config": {
                     "port": registry.settings.port,
                     "hls_time": registry.settings.hls_time,

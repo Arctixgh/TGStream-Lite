@@ -5,7 +5,7 @@ from pathlib import Path
 
 from tgstream_lite.config import ChannelConfig, Settings, parse_channels
 from tgstream_lite.hls import HLSStreamSession
-from tgstream_lite.server import StreamRegistry, build_m3u_playlist, create_app
+from tgstream_lite.server import StreamRegistry, _format_uptime, build_m3u_playlist, create_app
 
 
 async def _asgi_get(app, path: str, host: str = "192.168.1.50:8080"):
@@ -109,7 +109,13 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(status, 200)
             status_payload = json.loads(status_body)
             self.assertEqual(status_payload["status"], "ok")
-            self.assertIn("uptime_sec", status_payload)
+            self.assertIn("uptime", status_payload)
+            self.assertEqual(_format_uptime(7272), "2h 1m 12s")
+            self.assertEqual(_format_uptime(3600), "1h")
+            self.assertEqual(_format_uptime(123), "2m 3s")
+            self.assertEqual(_format_uptime(120), "2m")
+            self.assertEqual(_format_uptime(50), "50s")
+            self.assertEqual(_format_uptime(0), "0s")
             self.assertIn("config", status_payload)
             self.assertIn("telegram", status_payload)
             self.assertEqual(len(status_payload["channels"]), 2)
