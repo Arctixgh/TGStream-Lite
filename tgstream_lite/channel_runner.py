@@ -151,6 +151,11 @@ class ChannelRunner:
         self.current_msg_id: Optional[int] = None
         self.current_file_name: Optional[str] = None
         self.current_elapsed_sec: float = 0.0
+        self.current_duration_sec: Optional[float] = None
+        self.current_started_at: Optional[float] = None
+        self.playlist: List[VideoPost] = []
+        self.current_index: int = -1
+        self.track_metadata: Dict[tuple[int, int], VideoPost] = {}
         self.total_videos: int = 0
         self.paused_idle: bool = False
         self._idle_aborted: bool = False
@@ -256,6 +261,8 @@ class ChannelRunner:
         self.current_msg_id = post.msg_id
         self.current_file_name = post.file_name
         self.current_elapsed_sec = max(0.0, start_offset_sec)
+        self.current_duration_sec = post.duration_sec
+        self.current_started_at = time.time() - self.current_elapsed_sec
         published_any = False
         elapsed = max(0.0, start_offset_sec)
         last_saved_elapsed = elapsed
@@ -388,6 +395,9 @@ class ChannelRunner:
             else:
                 posts.extend(added)
             self.total_videos = len(posts)
+            self.track_metadata.update(
+                {(post.cid, post.msg_id): post for post in added}
+            )
             LOGGER.info("[%s] Added %d new video(s) to active playlist (total=%d)", self.channel.cid, len(added), len(posts))
 
     async def _wait_for_refresh_or_stop(self) -> None:
@@ -436,6 +446,9 @@ class ChannelRunner:
                         LOGGER.warning("[%s] No playable video posts found; retrying in %.1fs", self.channel.cid, self._empty_retry_delay)
                         await self._wait_or_stop(self._empty_retry_delay)
                         continue
+                    self.track_metadata = {
+                        (post.cid, post.msg_id): post for post in posts
+                    }
 
                 resume_offset = 0.0
                 resumed_first = False
@@ -464,6 +477,7 @@ class ChannelRunner:
                             swap_idx = random.randrange(1, len(posts))
                             posts[0], posts[swap_idx] = posts[swap_idx], posts[0]
 
+                self.playlist = posts
                 first_cycle = False
                 self.total_videos = len(posts)
                 last_refresh_at = time.monotonic()
@@ -490,6 +504,7 @@ class ChannelRunner:
                         break
 
                     post = posts[idx]
+                    self.current_index = idx
                     idx += 1
                     offset = resume_offset
                     resume_offset = 0.0
@@ -520,6 +535,7 @@ class ChannelRunner:
                                 if new_idx >= len(posts):
                                     break
                                 post = posts[new_idx]
+                                self.current_index = new_idx
                                 new_idx += 1
                                 if await self._play_post_with_recovery(post, initial_offset=0.0):
                                     last_played_msg_id = post.msg_id

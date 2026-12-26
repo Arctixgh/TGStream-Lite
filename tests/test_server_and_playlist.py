@@ -1,7 +1,9 @@
 import json
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 from tgstream_lite.config import (
     ChannelConfig,
@@ -10,7 +12,13 @@ from tgstream_lite.config import (
     parse_channels,
 )
 from tgstream_lite.hls import HLSStreamSession
-from tgstream_lite.server import StreamRegistry, _format_uptime, build_m3u_playlist, create_app
+from tgstream_lite.server import (
+    StreamRegistry,
+    _format_uptime,
+    build_m3u_playlist,
+    build_xmltv_guide,
+    create_app,
+)
 
 
 async def _asgi_get(app, path: str, host: str = "192.168.1.50:8080"):
@@ -66,10 +74,93 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
             ChannelConfig(-1002, "Music"),
         ]
         m3u = build_m3u_playlist(channels, "http://192.168.1.10:8080/")
-        self.assertTrue(m3u.startswith("#EXTM3U\n"))
-        self.assertIn('#EXTINF:-1 tvg-id="-1001" tvg-name="Movies" group-title="TGStream-Lite",Movies', m3u)
+        self.assertTrue(
+            m3u.startswith(
+                '#EXTM3U url-tvg="http://192.168.1.10:8080/epg.xml" '
+                'x-tvg-url="http://192.168.1.10:8080/epg.xml"\n'
+            )
+        )
+        self.assertIn(
+            '#EXTINF:-1 tvg-id="-1001" tvg-name="Movies" tvg-chno="1" '
+            'group-title="TGStream-Lite",Movies',
+            m3u,
+        )
+        self.assertIn('tvg-chno="2"', m3u)
         self.assertIn("http://192.168.1.10:8080/hls/-1001/index.m3u8", m3u)
         self.assertIn("http://192.168.1.10:8080/hls/-1002/index.m3u8", m3u)
+
+    def test_build_xmltv_guide_uses_cached_tracks_and_wraps_playlist(self):
+        channel = ChannelConfig(-1001, "Movies")
+        now = 1_700_000_000.0
+        posts = [
+            SimpleNamespace(
+                cid=-1001,
+                msg_id=1,
+                file_name="Current Film.mp4",
+                file_size=2 * 1024 * 1024,
+                duration_sec=120.0,
+            ),
+            SimpleNamespace(
+                cid=-1001,
+                msg_id=2,
+                file_name="Next Episode.mkv",
+                file_size=0,
+                duration_sec=30.0,
+            ),
+        ]
+        runner = SimpleNamespace(
+            playlist=posts,
+            track_metadata={(post.cid, post.msg_id): post for post in posts},
+            current_msg_id=1,
+            current_index=0,
+            current_elapsed_sec=60.0,
+            current_duration_sec=120.0,
+            current_started_at=now - 60.0,
+        )
+
+        body = build_xmltv_guide(
+            [channel],
+            {channel.cid: runner},
+            {channel.cid},
+            "https://tv.example.com",
+            now_epoch=now,
+            upcoming_count=2,
+        )
+        root = ET.fromstring(body)
+        channel_node = root.find("channel")
+        self.assertEqual(channel_node.attrib["id"], str(channel.cid))
+        self.assertEqual(channel_node.findtext("display-name"), "Movies")
+        self.assertEqual(
+            channel_node.find("icon").attrib["src"],
+            "https://tv.example.com/channel/-1001/logo",
+        )
+
+        programmes = root.findall("programme")
+        self.assertEqual(len(programmes), 3)
+        self.assertEqual(programmes[0].findtext("title"), "Current Film")
+        self.assertEqual(programmes[0].attrib["start"], "20231114221220 +0000")
+        self.assertEqual(programmes[0].attrib["stop"], "20231114221420 +0000")
+        self.assertIn("Track 1/2", programmes[0].findtext("desc"))
+        self.assertEqual(programmes[1].findtext("title"), "Next Episode")
+        self.assertEqual(programmes[2].findtext("title"), "Current Film")
+
+        runner.current_msg_id = 2
+        runner.current_index = 1
+        runner.current_started_at = now - 10.0
+        runner.current_elapsed_sec = 10.0
+        runner.current_duration_sec = 30.0
+        runner.settings = SimpleNamespace(hls_loop_all=False)
+        non_looping_root = ET.fromstring(
+            build_xmltv_guide(
+                [channel],
+                {channel.cid: runner},
+                set(),
+                "https://tv.example.com",
+                now_epoch=now,
+                upcoming_count=2,
+            )
+        )
+        self.assertEqual(len(non_looping_root.findall("programme")), 1)
 
     async def test_playlist_endpoint_uses_base_url_and_syncs_names(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -98,12 +189,23 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("channel/-1002/logo", text)
             self.assertIn("https://tv.example.com/hls/-1001/index.m3u8", text)
             self.assertIn("https://tv.example.com/hls/-1002/index.m3u8", text)
+            self.assertIn('url-tvg="https://tv.example.com/epg.xml"', text)
             self.assertIn(",Cinema\n", text)
 
             status, headers, logo_body = await _asgi_get(app, "/channel/-1001/logo")
             self.assertEqual(status, 200)
             self.assertEqual(headers.get("content-type"), "image/jpeg")
             self.assertEqual(logo_body, b"\xff\xd8\xff\xe0fakejpeg")
+
+            for epg_path in ("/epg.xml", "/api/v1/epg.xml"):
+                status, headers, epg_body = await _asgi_get(app, epg_path)
+                self.assertEqual(status, 200)
+                self.assertEqual(headers.get("content-type"), "application/xml; charset=utf-8")
+                epg_root = ET.fromstring(epg_body)
+                self.assertEqual(
+                    [node.attrib["id"] for node in epg_root.findall("channel")],
+                    ["-1001", "-1002"],
+                )
 
             status, _, hls_body = await _asgi_get(app, "/hls/-1001/index.m3u8")
             self.assertEqual(status, 200)

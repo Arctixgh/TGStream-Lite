@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import time
 from collections import OrderedDict
@@ -27,6 +28,7 @@ class VideoPost:
     file_size: int
     mime_type: str
     file_name: str
+    duration_sec: Optional[float] = None
 
 
 @dataclass
@@ -65,6 +67,10 @@ def extract_video_post(cid: int, msg: object) -> Optional[VideoPost]:
         return None
 
     msg_id = int(getattr(msg, "id", 0) or 0)
+    try:
+        duration = float(getattr(media, "duration", 0) or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
     return VideoPost(
         cid=cid,
         msg_id=msg_id,
@@ -73,6 +79,7 @@ def extract_video_post(cid: int, msg: object) -> Optional[VideoPost]:
         file_size=file_size,
         mime_type=getattr(media, "mime_type", None) or "video/mp4",
         file_name=getattr(media, "file_name", None) or f"video_{cid}_{msg_id}.mp4",
+        duration_sec=duration if math.isfinite(duration) and duration > 0 else None,
     )
 
 

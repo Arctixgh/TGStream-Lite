@@ -1,11 +1,34 @@
 import time
 import unittest
+from types import SimpleNamespace
 
 from tgstream_lite.config import Settings
-from tgstream_lite.telegram_client import TelegramService, _ClientSlot
+from tgstream_lite.telegram_client import TelegramService, _ClientSlot, extract_video_post
 
 
 class TestTelegramWorkerCooldown(unittest.TestCase):
+    def test_extract_video_post_caches_only_valid_duration(self) -> None:
+        media = SimpleNamespace(
+            file_size=100,
+            file_id="file",
+            file_unique_id="unique",
+            mime_type="video/mp4",
+            file_name="episode.mp4",
+            duration=91.5,
+        )
+        post = extract_video_post(
+            -1001,
+            SimpleNamespace(id=7, empty=False, video=media, document=None),
+        )
+        self.assertEqual(post.duration_sec, 91.5)
+
+        media.duration = float("nan")
+        post = extract_video_post(
+            -1001,
+            SimpleNamespace(id=7, empty=False, video=media, document=None),
+        )
+        self.assertIsNone(post.duration_sec)
+
     def test_select_slot_skips_worker_in_floodwait_cooldown(self) -> None:
         svc = TelegramService(Settings(api_id=1, api_hash="h", bot_token="t"))
         now = time.monotonic()

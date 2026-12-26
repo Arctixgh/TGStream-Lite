@@ -4,7 +4,7 @@
 
 **Lightweight, self-contained Telegram-to-HLS & IPTV live streamer for low-resource devices**
 
-![Version](https://img.shields.io/badge/version-1.1.7-blue)
+![Version](https://img.shields.io/badge/version-1.1.8-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2F%20MPEG--TS-007808?logo=ffmpeg&logoColor=white)
 
@@ -23,7 +23,7 @@ Reads video posts from one or more Telegram channels in chronological order, loo
 - **Lightweight Playlist Resume** — Persists the last played `msg_id` and elapsed `offset_sec` per channel in a tiny JSON file (`RESUME_STATE_FILE`, default `resume_state.json`) and resumes via fast FFmpeg input seeking with automatic fallback to `0s`.
 - **Live Playlist Refresh & Optional Idle Pause** — Picks up newly uploaded Telegram videos mid-cycle via `/refresh` or `PLAYLIST_REFRESH_MIN`, and optionally pauses unwatched channels via `IDLE_PAUSE_SEC` (default `0` = continuously live).
 - **Multi-Bot Worker Pool** — Optional `MULTI_TOKEN1`, `MULTI_TOKEN2`, ... workers distribute Telegram chunk downloads across bot clients with automatic fallback to the primary client.
-- **Channel Metadata & Logos** — Resolves Telegram channel titles and profile photos for `/playlist.m3u` (`tvg-name`, `tvg-logo`) and `/channel/{cid}/logo`.
+- **Channel Metadata, Logos & EPG** — Resolves channel titles and profile photos, publishes XMLTV at `/epg.xml`, and advertises it from `/playlist.m3u` for automatic IPTV guide discovery.
 - **Fault-Tolerant & Clean Shutdown** — Channels run independently, skip corrupt/unplayable posts without disrupting other channels, and clean up `hls/` segments and subprocesses on `Ctrl+C`.
 
 ---
@@ -121,6 +121,8 @@ Assuming `HOST=0.0.0.0`, `PORT=8080`, and server LAN IP `192.168.1.50`:
 | Endpoint | Purpose | Example |
 | --- | --- | --- |
 | `/playlist.m3u` | Combined IPTV M3U playlist | `http://192.168.1.50:8080/playlist.m3u` |
+| `/epg.xml` | XMLTV channel guide with now-playing and upcoming tracks | `http://192.168.1.50:8080/epg.xml` |
+| `/api/v1/epg.xml` | Alias for the XMLTV channel guide | `http://192.168.1.50:8080/api/v1/epg.xml` |
 | `/hls/{cid}/index.m3u8` | Live HLS playlist for a channel | `http://192.168.1.50:8080/hls/-1001234567890/index.m3u8` |
 | `/channel/{cid}/logo` | Channel profile photo (JPEG) | `http://192.168.1.50:8080/channel/-1001234567890/logo` |
 | `/health` | Basic health & active channels JSON | `http://192.168.1.50:8080/health` |
@@ -129,6 +131,7 @@ Assuming `HOST=0.0.0.0`, `PORT=8080`, and server LAN IP `192.168.1.50`:
 
 > [!NOTE]
 > Set `BASE_URL=http://192.168.1.50:8080` (or your reverse-proxy HTTPS URL) in `.env` so `/playlist.m3u` always emits reachable URLs for other devices.
+> The M3U advertises `/epg.xml` through `url-tvg` and `x-tvg-url`; the guide is generated from the in-memory playlist metadata and does not make Telegram requests when players refresh it.
 
 ---
 

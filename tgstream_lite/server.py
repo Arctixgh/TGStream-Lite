@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import math
 import os
 import re
 import socket
 import time
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
@@ -19,6 +22,16 @@ from tgstream_lite.transcoder import MediaSource
 
 _SAFE_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _RANGE_RE = re.compile(r"bytes=(\d+)-(\d*)")
+
+
+def _resolve_base_url(request: Request, settings: Settings) -> str:
+    if settings.base_url:
+        return settings.base_url
+    request_base = str(request.base_url).rstrip("/")
+    if "127.0.0.1" in request_base or "localhost" in request_base:
+        lan_ip = get_lan_ip()
+        return f"http://{lan_ip}:{settings.port}" if lan_ip else request_base
+    return request_base
 
 
 def _format_uptime(seconds: float) -> str:
@@ -54,17 +67,190 @@ def build_m3u_playlist(
 ) -> str:
     """Build a standard IPTV-compatible M3U playlist for all configured channels."""
     base = base_url.rstrip("/")
-    lines = ["#EXTM3U"]
-    for ch in channels:
+    epg_url = f"{base}/epg.xml"
+    safe_epg_url = epg_url.replace("\r", "").replace("\n", "").replace('"', "'")
+    lines = [
+        f'#EXTM3U url-tvg="{safe_epg_url}" x-tvg-url="{safe_epg_url}"'
+    ]
+    for channel_number, ch in enumerate(channels, 1):
         clean_name = ch.name.replace("\r", " ").replace("\n", " ").strip() or f"Channel {ch.cid}"
         safe_attr = clean_name.replace('"', "'")
         stream_url = f"{base}/hls/{ch.cid}/index.m3u8"
         logo_attr = f' tvg-logo="{base}/channel/{ch.cid}/logo"' if (logo_cids and ch.cid in logo_cids) else ""
         lines.append(
-            f'#EXTINF:-1 tvg-id="{ch.cid}" tvg-name="{safe_attr}"{logo_attr} group-title="TGStream-Lite",{clean_name}'
+            f'#EXTINF:-1 tvg-id="{ch.cid}" tvg-name="{safe_attr}" '
+            f'tvg-chno="{channel_number}"{logo_attr} group-title="TGStream-Lite",{clean_name}'
         )
         lines.append(stream_url)
     return "\n".join(lines) + "\n"
+
+
+def _clean_program_title(file_name: str) -> str:
+    leaf = file_name.replace("\\", "/").rsplit("/", 1)[-1].strip()
+    return Path(leaf).stem.strip() or leaf or "Untitled"
+
+
+def _positive_duration(value: Any) -> Optional[float]:
+    try:
+        duration = float(value)
+    except (TypeError, ValueError):
+        return None
+    return duration if math.isfinite(duration) and duration > 0 else None
+
+
+def _xmltv_timestamp(timestamp: float) -> str:
+    return datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y%m%d%H%M%S %z")
+
+
+def _add_programme(
+    root: ET.Element,
+    cid: int,
+    title: str,
+    start: float,
+    stop: float,
+    file_name: str,
+    file_size: int,
+    position: Optional[int] = None,
+    total: Optional[int] = None,
+) -> None:
+    programme = ET.SubElement(
+        root,
+        "programme",
+        {
+            "start": _xmltv_timestamp(start),
+            "stop": _xmltv_timestamp(stop),
+            "channel": str(cid),
+        },
+    )
+    ET.SubElement(programme, "title", {"lang": "en"}).text = title
+    description: List[str] = []
+    if position is not None and total is not None:
+        description.append(f"Track {position}/{total}")
+    if file_size > 0:
+        description.append(f"{file_size / (1024 * 1024):.1f} MB")
+    if file_name:
+        description.append(file_name)
+    if description:
+        ET.SubElement(programme, "desc", {"lang": "en"}).text = " | ".join(description)
+
+
+def build_xmltv_guide(
+    channels: List[ChannelConfig],
+    runners: Dict[int, Any],
+    logo_cids: Set[int],
+    base_url: str,
+    now_epoch: Optional[float] = None,
+    upcoming_count: int = 8,
+    fallback_slot_seconds: int = 25 * 60,
+) -> bytes:
+    """Build a lightweight XMLTV guide from each runner's in-memory playlist."""
+    now = time.time() if now_epoch is None else now_epoch
+    base = base_url.rstrip("/")
+    root = ET.Element("tv", {"source-info-name": "TGStream-Lite"})
+
+    for channel in channels:
+        cid = channel.cid
+        channel_node = ET.SubElement(root, "channel", {"id": str(cid)})
+        ET.SubElement(channel_node, "display-name", {"lang": "en"}).text = channel.name
+        if cid in logo_cids:
+            ET.SubElement(
+                channel_node,
+                "icon",
+                {"src": f"{base}/channel/{cid}/logo"},
+            )
+
+        runner = runners.get(cid)
+        if runner is None:
+            continue
+
+        playlist = getattr(runner, "playlist", [])
+        metadata = getattr(runner, "track_metadata", {})
+        current_msg_id = getattr(runner, "current_msg_id", None)
+        current_index = getattr(runner, "current_index", -1)
+        current_post = None
+        if (
+            isinstance(current_index, int)
+            and 0 <= current_index < len(playlist)
+            and playlist[current_index].msg_id == current_msg_id
+        ):
+            current_post = playlist[current_index]
+        elif current_msg_id is not None:
+            current_post = next(
+                (post for post in playlist if post.msg_id == current_msg_id),
+                None,
+            )
+            if current_post is not None:
+                current_index = playlist.index(current_post)
+        if current_post is not None:
+            current_post = metadata.get((cid, current_post.msg_id), current_post)
+
+        cursor = now
+        elapsed = max(0.0, float(getattr(runner, "current_elapsed_sec", 0.0) or 0.0))
+        if current_msg_id is not None:
+            file_name = (
+                current_post.file_name
+                if current_post is not None
+                else str(getattr(runner, "current_file_name", "") or "")
+            )
+            title = _clean_program_title(file_name)
+            start = getattr(runner, "current_started_at", None)
+            if not isinstance(start, (int, float)) or not math.isfinite(start):
+                start = now - elapsed
+            duration = _positive_duration(
+                getattr(current_post, "duration_sec", None)
+                or getattr(runner, "current_duration_sec", None)
+            )
+            current_length = max(
+                duration or float(fallback_slot_seconds),
+                elapsed + 1.0,
+            )
+            cursor = float(start) + current_length
+            _add_programme(
+                root,
+                cid,
+                title,
+                float(start),
+                cursor,
+                file_name,
+                int(getattr(current_post, "file_size", 0) or 0),
+                current_index + 1 if current_index >= 0 else None,
+                len(playlist) if current_index >= 0 else None,
+            )
+
+        if not playlist:
+            continue
+        loop_enabled = getattr(
+            getattr(runner, "settings", None),
+            "hls_loop_all",
+            True,
+        )
+        next_index = current_index + 1 if current_msg_id is not None else max(0, current_index)
+        if loop_enabled:
+            next_index %= len(playlist)
+        for offset in range(max(0, upcoming_count)):
+            playlist_index = next_index + offset
+            if loop_enabled:
+                playlist_index %= len(playlist)
+            elif playlist_index >= len(playlist):
+                break
+            post = playlist[playlist_index]
+            post = metadata.get((cid, post.msg_id), post)
+            duration = _positive_duration(post.duration_sec) or float(fallback_slot_seconds)
+            stop = cursor + duration
+            _add_programme(
+                root,
+                cid,
+                _clean_program_title(post.file_name),
+                cursor,
+                stop,
+                post.file_name,
+                post.file_size,
+                playlist_index + 1,
+                len(playlist),
+            )
+            cursor = stop
+
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
 
 class StreamRegistry:
@@ -228,16 +414,7 @@ def create_app(registry: StreamRegistry) -> FastAPI:
 
     @app.get("/playlist.m3u")
     async def playlist_m3u(request: Request):
-        if registry.settings.base_url:
-            base = registry.settings.base_url
-        else:
-            req_base = str(request.base_url).rstrip("/")
-            if "127.0.0.1" in req_base or "localhost" in req_base:
-                lan_ip = get_lan_ip()
-                base = f"http://{lan_ip}:{registry.settings.port}" if lan_ip else req_base
-            else:
-                base = req_base
-
+        base = _resolve_base_url(request, registry.settings)
         body = build_m3u_playlist(
             registry.channels,
             base,
@@ -248,6 +425,23 @@ def create_app(registry: StreamRegistry) -> FastAPI:
             media_type="audio/x-mpegurl; charset=utf-8",
             headers={
                 "Content-Disposition": 'inline; filename="playlist.m3u"',
+                "Cache-Control": "no-cache, no-store, must-revalidate",
+            },
+        )
+
+    @app.get("/epg.xml")
+    @app.get("/api/v1/epg.xml")
+    async def epg_xml(request: Request):
+        body = build_xmltv_guide(
+            registry.channels,
+            registry.runners,
+            set(registry.channel_logos),
+            _resolve_base_url(request, registry.settings),
+        )
+        return Response(
+            content=body,
+            headers={
+                "Content-Type": "application/xml; charset=utf-8",
                 "Cache-Control": "no-cache, no-store, must-revalidate",
             },
         )
