@@ -4,7 +4,7 @@
 
 **Lightweight, self-contained Telegram-to-HLS & IPTV live streamer for low-resource devices**
 
-![Version](https://img.shields.io/badge/version-1.2.0-blue)
+![Version](https://img.shields.io/badge/version-1.2.1-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2F%20MPEG--TS-007808?logo=ffmpeg&logoColor=white)
 
@@ -59,6 +59,22 @@ python -m tgstream_lite
 
 > [!TIP]
 > You can point to a custom env file path via `ENV_FILE=/path/to/custom.env`.
+
+### Docker
+
+Run directly from Docker Hub using your own `.env` file (no source code required):
+
+```bash
+docker run -d --name tgstream-lite --env-file .env -p 8080:8080 arctixhub/tgstream-lite:latest
+```
+
+Or build and run locally with Docker Compose:
+
+```bash
+cp .env.example .env
+# Edit .env with your credentials and CHANNELS
+docker compose up -d --build
+```
 
 ---
 
