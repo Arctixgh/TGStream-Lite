@@ -162,6 +162,52 @@ class TestServerAndPlaylist(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(non_looping_root.findall("programme")), 1)
 
+    def test_build_xmltv_guide_uses_remaining_duration_when_paused(self):
+        channel = ChannelConfig(-1001, "Movies")
+        now = 1_700_000_000.0
+        posts = [
+            SimpleNamespace(
+                cid=channel.cid,
+                msg_id=1,
+                file_name="Current Film.mp4",
+                file_size=0,
+                duration_sec=120.0,
+            ),
+            SimpleNamespace(
+                cid=channel.cid,
+                msg_id=2,
+                file_name="Next Film.mp4",
+                file_size=0,
+                duration_sec=60.0,
+            ),
+        ]
+        runner = SimpleNamespace(
+            playlist=posts,
+            track_metadata={(post.cid, post.msg_id): post for post in posts},
+            current_msg_id=1,
+            current_index=0,
+            current_elapsed_sec=60.0,
+            current_duration_sec=120.0,
+            current_started_at=now - 60.0,
+            paused_idle=True,
+        )
+
+        root = ET.fromstring(
+            build_xmltv_guide(
+                [channel],
+                {channel.cid: runner},
+                set(),
+                "https://tv.example.com",
+                now_epoch=now,
+                upcoming_count=1,
+            )
+        )
+        programmes = root.findall("programme")
+
+        self.assertEqual(programmes[0].attrib["start"], "20231114221320 +0000")
+        self.assertEqual(programmes[0].attrib["stop"], "20231114221420 +0000")
+        self.assertEqual(programmes[1].attrib["start"], "20231114221420 +0000")
+
     async def test_playlist_endpoint_uses_base_url_and_syncs_names(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             settings = Settings(

@@ -185,7 +185,10 @@ def build_xmltv_guide(
             current_post = metadata.get((cid, current_post.msg_id), current_post)
 
         cursor = now
+        # When paused_idle, 'now' is the anchor; elapsed is the position we would be at if resuming.
+        is_paused = getattr(runner, "paused_idle", False)
         elapsed = max(0.0, float(getattr(runner, "current_elapsed_sec", 0.0) or 0.0))
+
         if current_msg_id is not None:
             file_name = (
                 current_post.file_name
@@ -193,18 +196,31 @@ def build_xmltv_guide(
                 else str(getattr(runner, "current_file_name", "") or "")
             )
             title = _clean_program_title(file_name)
-            start = getattr(runner, "current_started_at", None)
-            if not isinstance(start, (int, float)) or not math.isfinite(start):
-                start = now - elapsed
+
+            # If paused, start is relative to 'now' to show it as playing from this moment in the EPG
+            if is_paused:
+                start = now
+            else:
+                start = getattr(runner, "current_started_at", None)
+                if not isinstance(start, (int, float)) or not math.isfinite(start):
+                    start = now - elapsed
+
             duration = _positive_duration(
                 getattr(current_post, "duration_sec", None)
                 or getattr(runner, "current_duration_sec", None)
             )
-            current_length = max(
-                duration or float(fallback_slot_seconds),
-                elapsed + 1.0,
+
+            full_length = duration or float(fallback_slot_seconds)
+            current_length = (
+                max(full_length - elapsed, 1.0)
+                if is_paused
+                else max(full_length, elapsed + 1.0)
             )
-            cursor = float(start) + current_length
+
+            if is_paused:
+                cursor = start + current_length
+            else:
+                cursor = float(start) + current_length
             _add_programme(
                 root,
                 cid,

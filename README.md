@@ -4,7 +4,7 @@
 
 **Lightweight, self-contained Telegram-to-HLS & IPTV live streamer for low-resource devices**
 
-![Version](https://img.shields.io/badge/version-1.1.8-blue)
+![Version](https://img.shields.io/badge/version-1.1.9-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2F%20MPEG--TS-007808?logo=ffmpeg&logoColor=white)
 
@@ -23,7 +23,7 @@ Reads video posts from one or more Telegram channels in chronological order, loo
 - **Lightweight Playlist Resume** — Persists the last played `msg_id` and elapsed `offset_sec` per channel in a tiny JSON file (`RESUME_STATE_FILE`, default `resume_state.json`) and resumes via fast FFmpeg input seeking with automatic fallback to `0s`.
 - **Live Playlist Refresh & Optional Idle Pause** — Picks up newly uploaded Telegram videos mid-cycle via `/refresh` or `PLAYLIST_REFRESH_MIN`, and optionally pauses unwatched channels via `IDLE_PAUSE_SEC` (default `0` = continuously live).
 - **Multi-Bot Worker Pool** — Optional `MULTI_TOKEN1`, `MULTI_TOKEN2`, ... workers distribute Telegram chunk downloads across bot clients with automatic fallback to the primary client.
-- **Channel Metadata, Logos & EPG** — Resolves channel titles and profile photos, publishes XMLTV at `/epg.xml`, and advertises it from `/playlist.m3u` for automatic IPTV guide discovery.
+- **Channel Metadata, Logos & EPG** — Resolves channel titles and profile photos, publishes XMLTV at `/epg.xml`, and advertises it from `/playlist.m3u` for automatic IPTV guide discovery. Refreshed guides account for the remaining playback duration when a channel is idle-paused.
 - **Fault-Tolerant & Clean Shutdown** — Channels run independently, skip corrupt/unplayable posts without disrupting other channels, and clean up `hls/` segments and subprocesses on `Ctrl+C`.
 
 ---
@@ -104,7 +104,7 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 | `MAX_CONCURRENT_TG_FETCHES` | `6` | Max concurrent Telegram chunk requests (`0` = unlimited) |
 | `PROBE_TIMEOUT_SEC` | `20` | `ffprobe` timeout in seconds (raise to `45` for slow/multi-channel `.mkv` probing) |
 | `FFMPEG_STALL_TIMEOUT_SEC` | `45` | Timeout before restarting a stalled `ffmpeg` process |
-| `LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`) |
+| `LOG_LEVEL` | `INFO` | Logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL`); Pyrogram warnings are filtered to reduce connection-retry noise |
 | `RESUME_STATE_FILE` | `resume_state.json` | Tiny JSON file remembering last played `msg_id` and elapsed `offset_sec` per channel (`off` to disable) |
 | `PLAYLIST_REFRESH_MIN` | `0` | Periodic check in minutes for newly uploaded channel videos (`0` = manual `/refresh` only) |
 | `IDLE_PAUSE_SEC` | `0` | Auto-pause channel after N seconds without HLS viewers (`0` = continuously live) |
