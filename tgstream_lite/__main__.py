@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import os
 import shutil
 import signal
 import sys
@@ -26,9 +27,17 @@ def _check_ffmpeg() -> None:
         )
 
 
+def _clean_hls_dir(hls_dir: str) -> None:
+    """Remove stale HLS segments/playlists before starting."""
+    if os.path.isdir(hls_dir):
+        shutil.rmtree(hls_dir, ignore_errors=True)
+    os.makedirs(hls_dir, exist_ok=True)
+
+
 async def run_service(settings: Settings) -> None:
     _check_ffmpeg()
     settings.validate()
+    _clean_hls_dir(settings.hls_output_dir)
     LOGGER.info("Starting TGStream-Lite v%s...", __version__)
 
     registry = StreamRegistry(settings)
