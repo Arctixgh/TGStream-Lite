@@ -4,7 +4,7 @@
 
 **Lightweight, self-contained Telegram-to-HLS & IPTV live streamer for low-resource devices**
 
-![Version](https://img.shields.io/badge/version-1.1.9-blue)
+![Version](https://img.shields.io/badge/version-1.2.0-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2F%20MPEG--TS-007808?logo=ffmpeg&logoColor=white)
 
@@ -59,6 +59,27 @@ python -m tgstream_lite
 
 > [!TIP]
 > You can point to a custom env file path via `ENV_FILE=/path/to/custom.env`.
+
+---
+
+## Docker
+
+Docker Compose is the recommended way to run TGStream-Lite in a container. Install Docker Engine with the Compose plugin, then from the project directory:
+
+```bash
+cp .env.example .env
+# Edit .env with your Telegram credentials and channel IDs
+docker compose up -d --build
+docker compose logs -f tgstream-lite
+```
+
+Compose passes `.env` to the container without adding it to the image. The `hls/` and `sessions/` directories are mounted from the project directory so generated segments and Telegram sessions persist across container restarts. `PORT` controls both the published host port and the port used inside the container (default `8080`).
+
+Stop the container with:
+
+```bash
+docker compose down
+```
 
 ---
 

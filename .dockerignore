@@ -1,0 +1,14 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.py[cod]
+*$py.class
+.env
+dist
+hls
+sessions
+resume_state.json
+scratch_*.py
+admin_channels.json
+tests
