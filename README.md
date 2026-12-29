@@ -17,6 +17,7 @@ Reads video posts from one or more Telegram channels in chronological order, loo
 ## Features
 
 - **Bounded Chunk Streaming** — Fetches media from Telegram in bounded byte ranges (`TG_CHUNK_SIZE_KB`, default `512` KB) without downloading full source videos to disk or memory.
+- **Buffered, Stalled-Stream Recovery** — Uses a bounded segment queue, fast FFmpeg input seeking for resume, automatic retry after mid-stream stalls, and skips corrupt or unplayable posts.
 - **Smart Copy vs. Transcode** — Copies H.264 8-bit video and AAC audio with near-zero CPU (`HLS_VIDEO_MODE=auto`, `HLS_AUDIO_MODE=auto`). Set both to `copy` to skip `ffprobe` completely for native-decoding IPTV players.
 - **Multi-Audio Track Support** — Maps all audio tracks (`-map 0:a?`) into MPEG-TS HLS segments and copies or transcodes each track independently in `auto` mode.
 - **Gapless Transitions** — Rebases MPEG-TS PTS/PCR timestamps and continuity counters across matching-layout videos, emitting `#EXT-X-DISCONTINUITY` only when stream layouts change.
@@ -60,25 +61,13 @@ python -m tgstream_lite
 > [!TIP]
 > You can point to a custom env file path via `ENV_FILE=/path/to/custom.env`.
 
-### Docker
+## Docker
 
 Run directly from Docker Hub using your own `.env` file (no source code required):
 
 ```bash
 docker run -d --name tgstream-lite --env-file .env -p 8080:8080 arctixhub/tgstream-lite:latest
 ```
-
-Or build and run locally with Docker Compose:
-
-```bash
-cp .env.example .env
-# Edit .env with your credentials and CHANNELS
-docker compose up -d --build
-```
-
----
-
-## Docker
 
 Docker Compose is the recommended way to run TGStream-Lite in a container. Install Docker Engine with the Compose plugin, then from the project directory:
 
@@ -89,7 +78,19 @@ docker compose up -d --build
 docker compose logs -f tgstream-lite
 ```
 
-Compose passes `.env` to the container without adding it to the image. The `hls/` and `sessions/` directories are mounted from the project directory so generated segments and Telegram sessions persist across container restarts. `PORT` controls both the published host port and the port used inside the container (default `8080`).
+Compose passes `.env` to the container without adding it to the image. By default, container HLS output and session data use container-local storage, so add volume mounts if sessions or resume state must survive container replacement. `PORT` controls both the published host port and the port used inside the container (default `8080`).
+
+For persistent Telegram session and resume data:
+
+```bash
+docker run -d --name tgstream-lite --env-file .env \
+  -p 8080:8080 \
+  -v "$(pwd)/sessions:/app/sessions" \
+  -v "$(pwd)/resume_state.json:/app/resume_state.json" \
+  arctixhub/tgstream-lite:latest
+```
+
+The resume-state bind file must exist as a file on the host (create it with `{}` if needed). On Windows PowerShell, use matching `--volume` paths for your host directories instead.
 
 Stop the container with:
 
@@ -119,6 +120,7 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `ENV_FILE` | `.env` | Optional path to a custom environment file |
 | `MULTI_TOKEN1`, `MULTI_TOKEN2`, ... | *(unset)* | Additional bot tokens to distribute media chunk downloads (workers must be members/admins of the channels) |
 | `HOST` | `0.0.0.0` | HTTP bind address |
 | `PORT` | `8080` | HTTP listen port |
@@ -169,6 +171,14 @@ Assuming `HOST=0.0.0.0`, `PORT=8080`, and server LAN IP `192.168.1.50`:
 > [!NOTE]
 > Set `BASE_URL=http://192.168.1.50:8080` (or your reverse-proxy HTTPS URL) in `.env` so `/playlist.m3u` always emits reachable URLs for other devices.
 > The M3U advertises `/epg.xml` through `url-tvg` and `x-tvg-url`; the guide is generated from the in-memory playlist metadata and does not make Telegram requests when players refresh it.
+
+The HTTP service exposes CORS for browser/HLS clients, supports byte-range requests for media, and publishes no-auth status or refresh endpoints. When exposed outside a trusted network, place TGStream-Lite behind a reverse proxy or firewall that provides access control.
+
+Use `/health` for a basic liveness check and `/status` for detailed runtime information, including:
+- Telegram primary/worker connection state, worker load, media data centers, and FloodWait cooldowns
+- Per-channel active HLS state, media/discontinuity sequences, buffered segment count, and idle-paused state
+- Current message ID, filename, elapsed offset, active FFmpeg job, and last viewer time
+- Configured shuffle/loop mode, concurrency limits, resume support, refresh interval, and uptime
 
 ---
 
@@ -231,6 +241,36 @@ To reduce disk usage further (e.g., on small SD cards or `tmpfs`), lower `HLS_LI
   - `60`–`120` *(recommended for saving CPU/bandwidth)*: Pauses FFmpeg and Telegram downloads 1–2 minutes after the last viewer leaves (and always after buffering at least 3 initial segments), waking up automatically when a viewer requests `index.m3u8`.
   - `300`: Better if you switch channels frequently and want fewer wake-up delays.
   - Avoid values under `30`, since IPTV players buffer ahead and may go >15–20s between segment polls.
+
+### Startup and Persistence
+
+- TGStream-Lite validates required Telegram credentials and channel IDs before starting.
+- It verifies that both `ffmpeg` and `ffprobe` are available on `PATH`.
+- Stale generated HLS output is removed on startup; channel playlists are rebuilt for the current session.
+- `Ctrl+C` or `SIGTERM` stops runners and the HTTP server, stops active media jobs, and cleans HLS staging/output.
+- `SESSION_DIR=sessions` caches Telegram bot session files for faster and less repetitive login across native restarts. Use `SESSION_DIR=memory` or `SESSION_DIR=off` to disable disk session persistence.
+- `RESUME_STATE_FILE=resume_state.json` persists lightweight per-channel playback positions. Set it to `off`, `none`, or `false` to disable resume.
+- `ENV_FILE=/path/to/custom.env` overrides the default `.env` location. Docker and native processes can still use standard environment variables; values in a custom env file fill variables that are not already exported.
+
+### Fault Recovery
+
+- Corrupt or failed videos are skipped so they do not block the rest of a channel.
+- FFmpeg stalls restart with a bounded recovery attempt and seek to the recorded elapsed offset.
+- Telegram workers distribute chunk downloads and fail over to the primary or another worker; worker selection avoids clients in FloodWait cooldown where possible.
+- If a newly uploaded video refresh is requested, duplicate Telegram message IDs are ignored and only genuinely new posts are appended.
+
+### Troubleshooting
+
+| Symptom | Likely Check |
+| --- | --- |
+| Service exits before startup | Confirm `API_ID`, `API_HASH`, `BOT_TOKEN` or `USER_SESSION`, and at least one negative Telegram channel ID in `CHANNELS` |
+| `ffmpeg`/`ffprobe` error | Install FFmpeg and ensure both executables are on `PATH` |
+| Channel has no playable video | Confirm the bot/user can access the channel and that its posts contain Telegram video or video-document media |
+| Player cannot reach streams | Set `BASE_URL` to a reachable LAN/LAN-IP or HTTPS reverse-proxy URL |
+| Port or segment buffering problems | Check `PORT`, `HLS_LIST_SIZE`, `HLS_TIME`, and client/network buffer support |
+| HEVC/AV1/10-bit playback problems | Try `HLS_VIDEO_MODE=h264` and `HLS_AUDIO_MODE=aac`, or use `FFMPEG_PRESET=ultrafast` on weak hardware |
+| Slow startup on large channels | Increase `PROBE_TIMEOUT_SEC` and verify Telegram channel access; consider worker tokens for media downloads |
+| Container sessions disappear | Mount `SESSION_DIR` or set it to a persistent host volume |
 
 ---
 
