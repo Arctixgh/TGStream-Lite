@@ -386,7 +386,11 @@ class ChannelRunner:
             LOGGER.warning("[%s] Playlist refresh failed: %s", self.channel.cid, exc)
             return
         known_ids = {p.msg_id for p in posts}
-        added = [p for p in latest if p.msg_id not in known_ids]
+        added: List[VideoPost] = []
+        for post in latest:
+            if post.msg_id not in known_ids:
+                known_ids.add(post.msg_id)
+                added.append(post)
         if added:
             if self._shuffle:
                 remaining = posts[next_idx:] + added

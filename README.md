@@ -4,7 +4,7 @@
 
 **Lightweight, self-contained Telegram-to-HLS & IPTV live streamer for low-resource devices**
 
-![Version](https://img.shields.io/badge/version-1.2.2-blue)
+![Version](https://img.shields.io/badge/version-1.2.3-blue)
 ![Python](https://img.shields.io/badge/python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![FFmpeg](https://img.shields.io/badge/FFmpeg-HLS%20%2F%20MPEG--TS-007808?logo=ffmpeg&logoColor=white)
 
@@ -21,7 +21,7 @@ Reads video posts from one or more Telegram channels in chronological order, loo
 - **Multi-Audio Track Support** — Maps all audio tracks (`-map 0:a?`) into MPEG-TS HLS segments and copies or transcodes each track independently in `auto` mode.
 - **Gapless Transitions** — Rebases MPEG-TS PTS/PCR timestamps and continuity counters across matching-layout videos, emitting `#EXT-X-DISCONTINUITY` only when stream layouts change.
 - **Lightweight Playlist Resume** — Persists the last played `msg_id` and elapsed `offset_sec` per channel in a tiny JSON file (`RESUME_STATE_FILE`, default `resume_state.json`) and resumes via fast FFmpeg input seeking with automatic fallback to `0s`.
-- **Live Playlist Refresh & Optional Idle Pause** — Picks up newly uploaded Telegram videos mid-cycle via `/refresh` or `PLAYLIST_REFRESH_MIN`, and optionally pauses unwatched channels via `IDLE_PAUSE_SEC` (default `0` = continuously live).
+- **Live Playlist Refresh & Optional Idle Pause** — Picks up newly uploaded Telegram videos mid-cycle via `/refresh` or `PLAYLIST_REFRESH_MIN`, mixes new videos into the remaining shuffle queue without duplicates, and optionally pauses unwatched channels via `IDLE_PAUSE_SEC` (default `0` = continuously live).
 - **Multi-Bot Worker Pool** — Optional `MULTI_TOKEN1`, `MULTI_TOKEN2`, ... workers distribute Telegram chunk downloads across bot clients with automatic fallback to the primary client.
 - **Channel Metadata, Logos & EPG** — Resolves channel titles and profile photos, publishes XMLTV at `/epg.xml`, and advertises it from `/playlist.m3u` for automatic IPTV guide discovery. Refreshed guides account for the remaining playback duration when a channel is idle-paused.
 - **Fault-Tolerant & Clean Shutdown** — Channels run independently, skip corrupt/unplayable posts without disrupting other channels, and clean up `hls/` segments and subprocesses on `Ctrl+C`.
@@ -225,7 +225,7 @@ To reduce disk usage further (e.g., on small SD cards or `tmpfs`), lower `HLS_LI
   - `HLS_ORDER_CHANNELS`: Force sequential/in-order playback (shuffle **off**) for specific channel IDs (useful when `HLS_MODE=loop,shuffle` and you want story-based channels in order; takes precedence if an ID is in both).
   - Note: Looping (`loop` vs play-once) is always controlled by `HLS_MODE`; these two settings only override shuffle. IDs not present in `CHANNELS` are ignored.
 - **Resume (`RESUME_STATE_FILE=resume_state.json`)**: Saves the current `msg_id` and elapsed `offset_sec` every ~15 seconds so restarts resume near where playback left off via fast FFmpeg input seeking (with automatic fallback to `0s` if seeking fails). Set `RESUME_STATE_FILE=off` to always start from the first video.
-- **Live Playlist Refresh (`PLAYLIST_REFRESH_MIN=0`, `/refresh`)**: Trigger `GET` or `POST /refresh` anytime (or set `PLAYLIST_REFRESH_MIN=30`) to append newly uploaded Telegram videos to the active playlist between episodes without interrupting the current stream.
+- **Live Playlist Refresh (`PLAYLIST_REFRESH_MIN=0`, `/refresh`)**: Trigger `GET` or `POST /refresh` anytime (or set `PLAYLIST_REFRESH_MIN=30`) to append newly uploaded Telegram videos to the active playlist between episodes without interrupting the stream. In shuffle mode, new videos are mixed into the remaining queue and duplicate message IDs are ignored.
 - **Idle Auto-Pause (`IDLE_PAUSE_SEC=0`)**:
   - `0` *(default)*: Streams continuously 24/7 like live TV with zero startup delay.
   - `60`–`120` *(recommended for saving CPU/bandwidth)*: Pauses FFmpeg and Telegram downloads 1–2 minutes after the last viewer leaves (and always after buffering at least 3 initial segments), waking up automatically when a viewer requests `index.m3u8`.

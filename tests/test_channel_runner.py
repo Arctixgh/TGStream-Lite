@@ -463,9 +463,9 @@ class TestChannelRunner(unittest.IsolatedAsyncioTestCase):
                 if list_calls == 1:
                     return list(initial)
                 if list_calls == 2:
-                    return list(initial) + [new_post]
+                    return list(initial) + [new_post, new_post]
                 runner._stop_event.set()
-                return list(initial) + [new_post]
+                return list(initial) + [new_post, new_post]
 
             runner = ChannelRunner(
                 channel=ch,
