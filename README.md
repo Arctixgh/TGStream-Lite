@@ -78,7 +78,7 @@ docker compose up -d --build
 docker compose logs -f tgstream-lite
 ```
 
-Compose passes `.env` to the container without adding it to the image. By default, container HLS output and session data use container-local storage, so add volume mounts if sessions or resume state must survive container replacement. `PORT` controls both the published host port and the port used inside the container (default `8080`).
+Compose passes `.env` to the container without adding it to the image. By default, container HLS output and session data use container-local storage, so add volume mounts if sessions or resume state must survive container replacement. `PORT` controls the port used inside the container, while `HOST_PORT` controls the host port published by Docker (defaults: `PORT=8080`, `HOST_PORT=8080`). For example, `PORT=8000` and `HOST_PORT=8080` publish `8080:8000`.
 
 For persistent Telegram session and resume data:
 
@@ -124,6 +124,7 @@ See [`.env.example`](.env.example) for a ready-to-copy template.
 | `MULTI_TOKEN1`, `MULTI_TOKEN2`, ... | *(unset)* | Additional bot tokens to distribute media chunk downloads (workers must be members/admins of the channels) |
 | `HOST` | `0.0.0.0` | HTTP bind address |
 | `PORT` | `8080` | HTTP listen port |
+| `HOST_PORT` | `8080` | Docker host port published by Compose (`HOST_PORT:PORT`) |
 | `BASE_URL` | *(auto)* | Public/LAN base URL for `/playlist.m3u` (if blank, uses request host or auto-detected LAN IP) |
 | `HLS_OUTPUT_DIR` | `hls` | Directory for live HLS segments and playlists |
 | `HLS_TIME` | `4` | Target HLS segment duration in seconds |
